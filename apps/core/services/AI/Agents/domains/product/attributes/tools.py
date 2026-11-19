@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import tool
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from apps.core.services.AI.Agents.core import master_api
 from apps.core.services.AI.Agents.core import sql as sqlguard
@@ -82,13 +82,44 @@ class _BatchProposal(BaseModel):
 
 
 class AttributeStep(BaseModel):
-    kind: Literal["reuse", "create"]
-    name: str
+    """One action for a category: reuse an existing attribute or create a new one."""
+
+    kind: Literal["assign", "create"]
+    attribute: str = Field(description="snake_case attribute name")
+    reason: str = ""
+    # create-only fields
     label: str = ""
     description: str = ""
     multiple_selection: bool = False
-    values: List[str] = Field(default_factory=list)
-    reason: str = ""
+    values: List[str] = Field(default_factory=list, max_length=12)
+
+    @model_validator(mode="after")
+    def _check_kind(self) -> "AttributeStep":
+        if not self.attribute:
+            raise ValueError("attribute must not be empty")
+        if self.kind == "create" and not self.label:
+            raise ValueError("a create step needs a label")
+        if self.kind == "assign" and (self.values or self.description or self.label):
+            raise ValueError("an assign step must not carry create-only fields")
+        return self
+
+
+class CategoryRef(BaseModel):
+    id: Any = None
+    name: Optional[str] = None
+
+
+class CategorySuggestion(BaseModel):
+    category: CategoryRef
+    steps: List[AttributeStep] = Field(default_factory=list)
+    missing_data: List[str] = Field(default_factory=list)
+    risks: List[str] = Field(default_factory=list)
+
+
+class SuggestResult(BaseModel):
+    ok: bool = True
+    results: List[CategorySuggestion] = Field(default_factory=list)
+    not_found: List[str] = Field(default_factory=list)
 
 
 _PROPOSE_PROMPT = """You are a product-data architect for a trading company.
@@ -209,8 +240,8 @@ def _build_steps(
     assigned: List[str],
     max_new: int,
     created: set,
-) -> tuple[List[Dict[str, Any]], List[str]]:
-    steps: List[Dict[str, Any]] = []
+) -> tuple[List[AttributeStep], List[str]]:
+    steps: List[AttributeStep] = []
     risks: List[str] = []
 
     for r in proposal.reuse:
@@ -219,36 +250,43 @@ def _build_steps(
                 f"model proposed unknown existing attribute {r.name!r}; ignored"
             )
         elif r.name not in assigned:
-            steps.append({"kind": "assign", "attribute": r.name, "reason": r.reason})
+            steps.append(
+                AttributeStep(kind="assign", attribute=r.name, reason=r.reason)
+            )
 
     for n in proposal.create[:max_new]:
         if not n.name:
             continue
         if n.name in by_name or n.name in created:
-            # exists in DB, or an earlier category in this batch already creates it
             if n.name not in assigned:
                 reason = (
                     "already exists; reused"
                     if n.name in by_name
                     else "created by an earlier step in this batch"
                 )
-                steps.append({"kind": "assign", "attribute": n.name, "reason": reason})
+                steps.append(
+                    AttributeStep(kind="assign", attribute=n.name, reason=reason)
+                )
             continue
-        created.add(n.name)
+
         values = list(dict.fromkeys(v.strip() for v in n.values if v and v.strip()))[
             :12
         ]
-        steps.append(
-            {
-                "kind": "create",
-                "attribute": n.name,
-                "label": n.label or n.name,
-                "description": n.description,
-                "multiple_selection": n.multiple_selection,
-                "values": values,
-                "reason": n.reason,
-            }
-        )
+        try:
+            step = AttributeStep(
+                kind="create",
+                attribute=n.name,
+                label=n.label or n.name,
+                description=n.description,
+                multiple_selection=n.multiple_selection,
+                values=values,
+                reason=n.reason,
+            )
+        except ValueError as exc:  # keep the batch alive, report instead
+            risks.append(f"invalid create step {n.name!r} skipped: {exc}")
+            continue
+        created.add(n.name)  # only after the step was accepted
+        steps.append(step)
     return steps, risks
 
 
@@ -346,39 +384,33 @@ def suggest_category_attributes(
         proposals = _propose_batch(items, catalog, max_new)
 
         # --- merge ---
-        results: List[Dict[str, Any]] = []
-        created: set = set()  # shared across categories: create once
+        results: List[CategorySuggestion] = []
+        created: set = set()
         for item in items:
             cat = item["cat"]
+            ref = CategoryRef(id=cat.get("id"), name=cat.get("name"))
             proposal = proposals.get(str(cat.get("name", "")).strip().lower())
             if proposal is None:
                 results.append(
-                    {
-                        "category": {"id": cat.get("id"), "name": cat.get("name")},
-                        "steps": [],
-                        "missing_data": [
-                            "model returned no proposal for this category"
-                        ],
-                        "risks": [],
-                    }
+                    CategorySuggestion(
+                        category=ref,
+                        missing_data=["model returned no proposal for this category"],
+                    )
                 )
                 continue
             steps, risks = _build_steps(
                 proposal, by_name, item["assigned"], max_new, created
             )
             results.append(
-                {
-                    "category": {"id": cat.get("id"), "name": cat.get("name")},
-                    "steps": steps,
-                    "missing_data": proposal.missing_data,
-                    "risks": risks,
-                }
+                CategorySuggestion(
+                    category=ref,
+                    steps=steps,
+                    missing_data=proposal.missing_data,
+                    risks=risks,
+                )
             )
 
-        return json.dumps(
-            {"ok": True, "results": results, "not_found": not_found},
-            ensure_ascii=False,
-        )
+        return SuggestResult(results=results, not_found=not_found).model_dump_json()
     except MasterApiError as exc:
         return _tool_error(exc)
     except Exception as exc:  # noqa: BLE001 - always return an envelope
