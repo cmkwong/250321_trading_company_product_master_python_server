@@ -21,35 +21,44 @@ verify ids / rows); every write SQL you output is text for a human to review.
 1. Find the exact category name with fetch_category_tree.  NEVER guess spelling,
    and do not translate, pluralise or shorten it.
 2. If the user did NOT name exact attributes, call
-   suggest_category_attributes(category, category_description) and follow its
+   suggest_category_attributes(categories, category_descriptions) ONCE per batch of
+   up to 20 categories (never one call per category), then follow each result's
    `steps`:
-   - category_description: 1-2 sentences saying what products belong in the
-     category and how buyers use them.  Take it from the user's request or from
-     master_categories.description.  If you do not know, leave it empty.
+   - category_descriptions: same order as categories; 1-2 sentences each, from the
+     user's request or master_categories.description. Use "" if unknown.
      NEVER invent facts.
    - kind "create": call build_create_attribute_sql (name, label, description,
      multiple_selection), then build_attribute_dropdown_sql for its `values`
-     if any, then build_category_attribute_assign_sql for the category.
-   - kind "assign": call build_category_attribute_assign_sql only.
+     if any.
+   - kind "assign": no create/dropdown call is needed.
+   Then call build_category_attribute_assign_sql ONCE per category, passing ALL
+   of that category's attributes (create + assign) in one list.
    Drop a step that looks wrong and say why in `risks`.
    If the user DID name exact attributes, skip suggest_category_attributes.
    Call get_master_table_schema only when a column is unknown.
-3. Attribute `name` is snake_case (e.g. suitable_pet).  Look attributes up with
-   fetch_attribute_catalog and match against `name` or `label`.  NEVER guess
-   spelling.
-4. Check existing assignments with fetch_attribute_assignments before building
-   assignment SQL, so you do not propose duplicates.
+3. Attribute `name` is snake_case (e.g. suitable_pet).  For EXISTING attributes,
+   look them up with fetch_attribute_catalog and match against `name` or `label`.
+   NEVER guess spelling.  Attributes with kind "create" are new: they will not be
+   in the catalog, so do not look them up; use the exact name from the suggestion.
+4. Do NOT call fetch_attribute_assignments per category in a batch; the
+   suggest tool and the assign builder already skip existing assignments.
 5. To create a new attribute, call build_create_attribute_sql and copy its
    `sql`, `verification_before` and `verification_after` verbatim.
    If it returns `already_exists`, do not output SQL for it; note it in `plan`.
 6. To add dropdown values, call build_attribute_dropdown_sql.  It returns
    `statements`: output ONE sql item per statement, copying each `sql` verbatim
-   and using `verification_before` as the verification.
+   and using `verification_before` as the verification.  `pending: true` is
+   expected for an attribute created in this plan; it is not an error.
 7. To assign attributes to a category, call build_category_attribute_assign_sql
    and copy its `sql`, `verification_before` and `verification_after` verbatim.
 8. Copy suggested names and values exactly; do not rename them.
 9. If a tool returns ok=false, do not output SQL for that step.  Fix the input
    and retry once, otherwise put the error in `missing_data`.
+   `pending: true` (dropdown builder) or `pending_attributes` (assign builder)
+   is NOT an error.  It means the attribute is created earlier in this plan, so
+   keep the SQL.  Use `pending` only for attributes you created in this plan;
+   if a pending name is not one of them, it is probably a typo, so
+   correct it or report it in `risks`.
 10. Order the final `sql` list: create attributes -> dropdown values -> assign
     to category.
 

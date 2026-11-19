@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import tool
@@ -38,6 +38,11 @@ from apps.core.services.AI.Agents.core.plan_tools import (
     read_master_schema_file,
     read_table_definition,
 )
+from concurrent.futures import ThreadPoolExecutor
+
+MAX_CATEGORIES_PER_CALL = 20  # tool limit (what the agent may send)
+LLM_CHUNK_SIZE = 10  # categories per LLM call inside the tool
+MAX_PARALLEL_CHUNKS = 4
 
 
 class _Reuse(BaseModel):
@@ -59,200 +64,319 @@ class _New(BaseModel):
         return re.sub(r"[^a-z0-9]+", "_", str(v).strip().lower()).strip("_")
 
 
-# Proposal for attribute reuse and creation within a category.
-class _Proposal(BaseModel):
+class _CategoryProposal(BaseModel):
+    category: str = Field(description="Category name, copied EXACTLY from the input")
     reuse: List[_Reuse] = Field(
-        default_factory=list, description="Attributes proposed for reuse"
+        default_factory=list, description="Existing attributes to assign"
     )
     create: List[_New] = Field(
-        default_factory=list, description="Attributes proposed for creation"
+        default_factory=list, description="New attributes to create"
     )
-    missing_data: List[str] = Field(
-        default_factory=list, description="Data missing for attribute proposal"
+    missing_data: List[str] = Field(default_factory=list, description="Open questions")
+
+
+class _BatchProposal(BaseModel):
+    results: List[_CategoryProposal] = Field(
+        description="Exactly one entry per input category"
     )
+
+
+class AttributeStep(BaseModel):
+    kind: Literal["reuse", "create"]
+    name: str
+    label: str = ""
+    description: str = ""
+    multiple_selection: bool = False
+    values: List[str] = Field(default_factory=list)
+    reason: str = ""
 
 
 _PROPOSE_PROMPT = """You are a product-data architect for a trading company.
-Decide which attributes buyers need to filter and compare products in ONE category.
+You receive SEVERAL categories. For EACH one, decide which attributes buyers
+need to filter and compare its products.
 
 Rules:
-1. PREFER reusing an existing attribute. Create a new one only if no existing
+1. Return exactly one result per input category, with `category` copied exactly.
+2. PREFER reusing an existing attribute. Create a new one only if no existing
    attribute covers the meaning (check names AND labels, including synonyms).
-2. Choose attributes that distinguish products inside THIS category
+3. Choose attributes that distinguish products inside THAT category
    (material, size, capacity, power type...). Skip generic ones it does not need.
-3. name: snake_case ASCII. label: short Title Case, max 3 words.
-4. Dropdown values: 2-12 concise, mutually exclusive, real-world values.
+4. name: snake_case ASCII. label: short Title Case, max 3 words.
+5. Dropdown values: 2-12 concise, mutually exclusive, real-world values.
    If values are open-ended, leave values empty.
-5. multiple_selection = true only when a product can have several values at once.
-6. Do not repeat attributes already assigned to the category.
-7. At most MAX_NEW new attributes. Put doubts in missing_data.
-   Return ONLY a JSON object with keys: reuse, create, missing_data.
-8. Use category.description to understand what products this category covers.
-   If it is empty or unclear, add a question to missing_data instead of guessing.
-"""
+6. multiple_selection = true only when a product can have several values at once.
+7. Do not repeat attributes already assigned to that category.
+8. At most MAX_NEW new attributes PER category. Put doubts in missing_data.
+9. Use each category's description to understand what it covers. If it is
+   empty or unclear, add a question to missing_data instead of guessing.
+10. If several categories need the same new attribute, use the SAME name,
+    label and values for all of them.
+Return ONLY a JSON object: {"results": [{category, reuse, create, missing_data}, ...]}."""
 
 
-def _propose(
-    category: dict,
-    catalog: list,
-    assigned: list,
-    max_new: int,
-    category_description: str = "",
-) -> _Proposal:
-    llm = build_llm(DEFAULT_MODEL, temperature=0.0)
+def _propose_chunk(
+    chunk: List[Dict[str, Any]], catalog: list, max_new: int
+) -> Dict[str, _CategoryProposal]:
+    """
+    ONE LLM call for a chunk of categories. Returns {lowercase name: proposal}.
+    """
+    llm = build_llm(DEFAULT_MODEL, temperature=0)
     messages = [
         SystemMessage(content=_PROPOSE_PROMPT.replace("MAX_NEW", str(max_new))),
         HumanMessage(
             content=json.dumps(
                 {
-                    "category": {
-                        "name": category.get("name"),
-                        "description": category_description
-                        or category.get("description"),
-                    },
+                    "categories": [
+                        {
+                            "name": item["cat"].get("name"),
+                            "description": item["description"],
+                            "already_assigned": item["assigned"],
+                        }
+                        for item in chunk
+                    ],
                     "existing_attributes": [
                         {"name": a.get("name"), "label": a.get("label")}
                         for a in catalog
                     ],
-                    "already_assigned": assigned,
                 },
                 ensure_ascii=False,
             )
         ),
     ]
+    batch: Optional[_BatchProposal] = None
     try:
-        out = llm.with_structured_output(_Proposal, method="json_schema").invoke(
+        out = llm.with_structured_output(_BatchProposal, method="json_schema").invoke(
             messages
         )
-        if isinstance(out, _Proposal):
-            return out
-        if isinstance(out, dict):
-            return _Proposal.model_validate(out)
+        if isinstance(out, _BatchProposal):
+            batch = out
+        elif isinstance(out, dict):
+            batch = _BatchProposal.model_validate(out)
     except Exception:  # noqa: BLE001 - model/package without structured output
         pass
-    raw = message_text(llm.invoke(messages))
-    return _Proposal.model_validate(extract_json_block(raw) or {})
+    if batch is None:
+        raw = message_text(llm.invoke(messages))
+        batch = _BatchProposal.model_validate(extract_json_block(raw) or {})
+    return {p.category.strip().lower(): p for p in batch.results}
+
+
+# Propose attributes for a batch of categories, handling chunking and parallel execution.
+def _propose_batch(
+    items: List[Dict[str, Any]], catalog: list, max_new: int
+) -> Dict[str, _CategoryProposal]:
+    chunks = [
+        items[i : i + LLM_CHUNK_SIZE] for i in range(0, len(items), LLM_CHUNK_SIZE)
+    ]
+    merged: Dict[str, _CategoryProposal] = {}
+    if len(chunks) == 1:
+        return _propose_chunk(chunks[0], catalog, max_new)
+    with ThreadPoolExecutor(max_workers=min(len(chunks), MAX_PARALLEL_CHUNKS)) as pool:
+        for part in pool.map(lambda c: _propose_chunk(c, catalog, max_new), chunks):
+            merged.update(part)
+    return merged
 
 
 # Input schema for the suggest_category_attributes tool.
 class SuggestAttributesInput(BaseModel):
-    category: str = Field(
-        description="Exact category NAME as shown by fetch_category_tree, e.g. 'Wok'. "
-        "Do not translate, pluralise or guess."
-    )
-    category_description: str = Field(
-        default="",
+    categories: List[str] = Field(
         description=(
-            "1-2 sentences explaining what products belong in this category and "
-            "how buyers use them, e.g. 'Round-bottom cooking pans for stir-frying, "
-            "used in restaurant and home kitchens'. Use the user's wording; do not invent facts."
+            f"Exact category NAMES from fetch_category_tree, e.g. ['Wok', 'Frying Pan']. "
+            f"Maximum {MAX_CATEGORIES_PER_CALL} per call; for more, call the tool again "
+            "with the next batch. Do not translate, pluralise or guess."
+        )
+    )
+    category_descriptions: List[str] = Field(
+        default_factory=list,
+        description=(
+            "OPTIONAL. Same order and length as `categories`: 1-2 sentences per category "
+            "saying what products belong in it and how buyers use them. Use '' for unknown "
+            "ones. Use the user's wording; do not invent facts."
         ),
     )
     max_new: int = Field(
         default=5,
         ge=1,
         le=8,
-        description="Maximum number of NEW attributes to propose (1-8). Default 5.",
+        description="Maximum number of NEW attributes per category (1-8). Default 5.",
     )
+
+
+# Build the steps and risks for a given category proposal
+# considering existing attributes and newly created ones.
+def _build_steps(
+    proposal: _CategoryProposal,
+    by_name: Dict[str, Any],
+    assigned: List[str],
+    max_new: int,
+    created: set,
+) -> tuple[List[Dict[str, Any]], List[str]]:
+    steps: List[Dict[str, Any]] = []
+    risks: List[str] = []
+
+    for r in proposal.reuse:
+        if r.name not in by_name:
+            risks.append(
+                f"model proposed unknown existing attribute {r.name!r}; ignored"
+            )
+        elif r.name not in assigned:
+            steps.append({"kind": "assign", "attribute": r.name, "reason": r.reason})
+
+    for n in proposal.create[:max_new]:
+        if not n.name:
+            continue
+        if n.name in by_name or n.name in created:
+            # exists in DB, or an earlier category in this batch already creates it
+            if n.name not in assigned:
+                reason = (
+                    "already exists; reused"
+                    if n.name in by_name
+                    else "created by an earlier step in this batch"
+                )
+                steps.append({"kind": "assign", "attribute": n.name, "reason": reason})
+            continue
+        created.add(n.name)
+        values = list(dict.fromkeys(v.strip() for v in n.values if v and v.strip()))[
+            :12
+        ]
+        steps.append(
+            {
+                "kind": "create",
+                "attribute": n.name,
+                "label": n.label or n.name,
+                "description": n.description,
+                "multiple_selection": n.multiple_selection,
+                "values": values,
+                "reason": n.reason,
+            }
+        )
+    return steps, risks
 
 
 # Tool for suggesting category attributes based on existing catalog and assigned attributes.
 @tool(args_schema=SuggestAttributesInput)
 def suggest_category_attributes(
-    category: str, category_description: str = "", max_new: int = 5
+    categories: List[str],
+    category_descriptions: Optional[List[str]] = None,
+    max_new: int = 5,
 ) -> str:
-    """Decide which attributes (label + dropdown values) a product category should have.
+    """Decide which attributes (label + dropdown values) EACH of several product categories should have.
 
-    Returns a JSON envelope with `steps` (each step is either kind "assign" an
-    existing attribute, or "create" a new one with label and values).
-    It builds NO SQL and writes nothing: call the build_* tools for each step.
-    Do NOT use when the user already gave exact attribute names and values.
+    Pass a batch of up to 20 categories in ONE call (do not call once per category).
+    Returns a JSON envelope with `results`: one entry per category, each with `steps`
+    (kind "assign" an existing attribute, or "create" a new one with label and values).
+    A new attribute shared by several categories is "create" only once; later
+    categories get "assign". It builds NO SQL and writes nothing: call the build_*
+    tools for each step. Do NOT use when the user already gave exact attribute names
+    and values.
     """
     try:
-        max_new = max(1, min(int(max_new or 5), 8))
-        cats = _rows("master_categories")
-        key = str(category or "").strip().lower()
-        cat = next(
-            (
-                c
-                for c in cats
-                if key in (str(c.get("name", "")).lower(), str(c.get("id", "")).lower())
-            ),
-            None,
-        )
-        if cat is None:
+        names = [str(c).strip() for c in (categories or []) if str(c).strip()]
+        if not names:
             return json.dumps(
                 {
                     "ok": False,
-                    "error": f"category {category!r} not found",
-                    "hint": "Use fetch_category_tree to find the exact name.",
+                    "error": "no categories given",
+                    "hint": "Pass category names from fetch_category_tree.",
+                },
+                ensure_ascii=False,
+            )
+        if len(names) > MAX_CATEGORIES_PER_CALL:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"{len(names)} categories given; the limit is {MAX_CATEGORIES_PER_CALL}",
+                    "hint": f"Call again in batches of at most {MAX_CATEGORIES_PER_CALL}.",
+                },
+                ensure_ascii=False,
+            )
+        max_new = max(1, min(int(max_new or 5), 8))
+        descs = list(category_descriptions or [])
+
+        # --- read each table ONCE ---
+        cats = _rows("master_categories")
+        catalog = _rows("master_product_attributes")
+        assign = _rows("master_product_category_attribute_assign")
+
+        by_name = {str(a.get("name")): a for a in catalog}
+        attr_name_by_id = {str(a.get("id")): str(a.get("name")) for a in catalog}
+        assigned_by_cat: Dict[str, set] = {}
+        for r in assign:
+            assigned_by_cat.setdefault(str(r.get("category_id")), set()).add(
+                str(r.get("attribute_id"))
+            )
+        cat_index: Dict[str, Dict[str, Any]] = {}
+        for c in cats:
+            cat_index[str(c.get("name", "")).lower()] = c
+            cat_index[str(c.get("id", "")).lower()] = c
+
+        # --- resolve the requested categories ---
+        items: List[Dict[str, Any]] = []
+        not_found: List[str] = []
+        seen: set = set()
+        for i, name in enumerate(names):
+            cat = cat_index.get(name.lower())
+            if cat is None:
+                not_found.append(name)
+                continue
+            cid = str(cat.get("id"))
+            if cid in seen:
+                continue
+            seen.add(cid)
+            description = (descs[i] if i < len(descs) else "").strip() or str(
+                cat.get("description") or ""
+            ).strip()
+            assigned = sorted(
+                attr_name_by_id[a]
+                for a in assigned_by_cat.get(cid, ())
+                if a in attr_name_by_id
+            )
+            items.append({"cat": cat, "description": description, "assigned": assigned})
+
+        if not items:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"categories not found: {not_found!r}",
+                    "hint": "Use fetch_category_tree to find the exact names.",
                 },
                 ensure_ascii=False,
             )
 
-        catalog = _rows("master_product_attributes")
-        by_name = {str(a.get("name")): a for a in catalog}
-        assign = _rows("master_product_category_attribute_assign")
-        assigned_ids = {
-            r.get("attribute_id")
-            for r in assign
-            if r.get("category_id") == cat.get("id")
-        }
-        assigned = [str(a.get("name")) for a in catalog if a.get("id") in assigned_ids]
+        # --- LLM proposals (chunked, parallel) ---
+        proposals = _propose_batch(items, catalog, max_new)
 
-        # Determine the category description to provide context for attribute proposal.
-        description = (category_description or "").strip() or str(
-            cat.get("description") or ""
-        ).strip()
-
-        proposal = _propose(cat, catalog, assigned, max_new, description)
-
-        steps: List[Dict[str, Any]] = []
-        risks: List[str] = []
-        for r in proposal.reuse:
-            if r.name not in by_name:
-                risks.append(
-                    f"model proposed unknown existing attribute {r.name!r}; ignored"
+        # --- merge ---
+        results: List[Dict[str, Any]] = []
+        created: set = set()  # shared across categories: create once
+        for item in items:
+            cat = item["cat"]
+            proposal = proposals.get(str(cat.get("name", "")).strip().lower())
+            if proposal is None:
+                results.append(
+                    {
+                        "category": {"id": cat.get("id"), "name": cat.get("name")},
+                        "steps": [],
+                        "missing_data": [
+                            "model returned no proposal for this category"
+                        ],
+                        "risks": [],
+                    }
                 )
-            elif r.name not in assigned:
-                steps.append(
-                    {"kind": "assign", "attribute": r.name, "reason": r.reason}
-                )
-        for n in proposal.create[:max_new]:
-            if not n.name:
                 continue
-            if n.name in by_name:  # model missed that it already exists
-                if n.name not in assigned:
-                    steps.append(
-                        {
-                            "kind": "assign",
-                            "attribute": n.name,
-                            "reason": "already exists; reused",
-                        }
-                    )
-                continue
-            values = list(
-                dict.fromkeys(v.strip() for v in n.values if v and v.strip())
-            )[:12]
-            steps.append(
+            steps, risks = _build_steps(
+                proposal, by_name, item["assigned"], max_new, created
+            )
+            results.append(
                 {
-                    "kind": "create",
-                    "attribute": n.name,
-                    "label": n.label or n.name,
-                    "description": n.description,
-                    "multiple_selection": n.multiple_selection,
-                    "values": values,
-                    "reason": n.reason,
+                    "category": {"id": cat.get("id"), "name": cat.get("name")},
+                    "steps": steps,
+                    "missing_data": proposal.missing_data,
+                    "risks": risks,
                 }
             )
+
         return json.dumps(
-            {
-                "ok": True,
-                "category": {"id": cat.get("id"), "name": cat.get("name")},
-                "steps": steps,
-                "missing_data": proposal.missing_data,
-                "risks": risks,
-            },
+            {"ok": True, "results": results, "not_found": not_found},
             ensure_ascii=False,
         )
     except MasterApiError as exc:
@@ -566,47 +690,68 @@ def build_create_attribute_sql(
 
 @tool
 def build_attribute_dropdown_sql(attribute: str, values: List[str]) -> str:
-    """Build idempotent MySQL INSERTs adding dropdown values to an attribute. Read-only: nothing is executed."""
+    """Build idempotent MySQL INSERTs adding dropdown values to an attribute (by snake_case name). Works for an existing attribute and for a NEW one whose create SQL has not run yet (`pending: true`). Read-only: nothing is executed."""
     try:
+        name = str(attribute or "").strip()
+
         all_attrs = master_api._rows("master_product_attributes")
-        attr, candidates = master_api._resolve(all_attrs, "id", "name", attribute)
-        if attr is None:
+        attr, candidates = master_api._resolve(all_attrs, "id", "name", name)
+
+        if attr is not None:
+            attr_name = str(attr.get("name"))
+            pending = False
+        elif sqlguard.ATTRIBUTE_NAME_RE.match(name):
+            # not in the DB yet: assume its create SQL will run first
+            attr_name = name
+            pending = True
+        else:
             return json.dumps(
                 {
                     "ok": False,
-                    "error": f"attribute not found: {attribute!r}",
+                    "error": f"invalid attribute name {name!r} (must be snake_case)",
                     "candidates": candidates,
                 },
                 ensure_ascii=False,
             )
 
-        attr_id = str(attr.get("id"))
-        attr_name = attr.get("name")
+        lit = sqlguard._sql_literal
+        name_lit = lit(attr_name)
+
         statements = []
         for raw in values or []:
             value = str(raw).strip()
             if not value:
                 continue
-            val_lit = sqlguard._sql_literal(value)
+            val_lit = lit(value)
             stmt = (
                 "INSERT INTO master_product_attribute_dropdown (id, attribute_id, value)\n"
-                f"SELECT UUID(), {sqlguard._sql_literal(attr_id)}, {val_lit}\n"
-                "WHERE NOT EXISTS (SELECT 1 FROM master_product_attribute_dropdown "
-                f"WHERE attribute_id = {sqlguard._sql_literal(attr_id)} AND value = {val_lit});"
+                f"SELECT UUID(), a.id, {val_lit}\n"
+                "FROM master_product_attributes AS a\n"
+                f"WHERE a.name = {name_lit}\n"
+                "  AND NOT EXISTS (\n"
+                "    SELECT 1 FROM master_product_attribute_dropdown AS d\n"
+                f"    WHERE d.attribute_id = a.id AND d.value = {val_lit}\n"
+                "  );"
             )
             statements.append({"value": value, "sql": stmt})
 
         verification_before = (
-            "SELECT value FROM master_product_attribute_dropdown "
-            f"WHERE attribute_id = {sqlguard._sql_literal(attr_id)};"
+            "SELECT d.value FROM master_product_attribute_dropdown AS d\n"
+            "JOIN master_product_attributes AS a ON a.id = d.attribute_id\n"
+            f"WHERE a.name = {name_lit};"
         )
         return json.dumps(
             {
                 "ok": True,
                 "attribute": attr_name,
-                "attribute_id": attr_id,
+                "pending": pending,
                 "statements": statements,
                 "verification_before": verification_before,
+                "notes": (
+                    "Attribute does not exist yet; run its create SQL first."
+                    if pending
+                    else "Joined by attribute name; NOT EXISTS keeps each insert idempotent."
+                ),
             },
             ensure_ascii=False,
         )
