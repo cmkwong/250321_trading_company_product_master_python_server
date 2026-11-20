@@ -36,6 +36,10 @@ class ProductNameAgent(ToolLoopAgent):
     DEFAULT_MODEL_NAME = VISION_MODEL
     TOOLS = ()
     SYSTEM_PROMPT = NAME_SYSTEM_PROMPT
+    # The naming agent is a single ``model``-node graph: it renames from the
+    # supplied text/images only and never reads DB rows or earlier results, so
+    # it must not inherit the shared-memory tool from ``ToolLoopAgent``.
+    USE_SHARED_MEMORY = False
 
     def _build_llm(self):
         return build_llm(self.model, vision=True)

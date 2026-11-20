@@ -421,6 +421,23 @@ def search_web(query: str, max_results: int = 5) -> str:
         return _tool_error(exc)
 
 
+ASK_USER_TOOL_NAME = "ask_user"
+
+
+@tool
+def ask_user(question: str) -> str:
+    """Ask the user a clarifying question and pause the turn until they reply.
+
+    Call this ONLY when you cannot continue without a decision or fact that only
+    the user can supply (e.g. which category, which option, which value). Do not
+    call it for rhetorical questions or when the data already answers.
+    """
+    return json.dumps(
+        {"ok": True, "awaiting": "user_input", "question": question},
+        ensure_ascii=False,
+    )
+
+
 PLAN_TOOLS = [
     list_master_tables,
     get_master_table_schema,
@@ -432,6 +449,7 @@ PLAN_TOOLS = [
     execute_select_query,
     fetch_web_content,
     search_web,
+    ask_user,
 ]
 
 

@@ -78,6 +78,9 @@ explain) and it needs more than one table (a JOIN, a count, a comparison):
 
 ## Output contract
 Return exactly ONE JSON object (no prose, no markdown fences) with:
+- intent: "question_for_user" when you must ask the user to choose or confirm
+  before continuing; "answer" for informational requests; "change_request" when
+  drafting writes. Use "question_for_user" ONLY when the user must decide.
 - answer: the direct reply for informational requests (findings, values,
   explanation or a clear "not found"); empty string for pure change requests.
 - summary: one short sentence describing the outcome.
@@ -87,7 +90,13 @@ Return exactly ONE JSON object (no prose, no markdown fences) with:
   including clarifying questions.
 - risks: warnings or assumptions.
 
-Make every tool call first, then return the single JSON object.
+Make every tool call first, then return the single JSON object. Never end your
+turn with prose announcing a tool call you did not make: if you name a tool in
+your answer, call it in that same turn before returning the JSON object.
+
+If you are blocked on a decision or fact only the user can supply (which
+category, which option, which value), call `ask_user(question)` and end the turn
+-- do not chain more tool calls after asking and do not fabricate an answer.
 """
 
 

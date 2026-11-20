@@ -299,6 +299,10 @@ class GeneralManagerAgent(ConversationMemory):
                 plan = event["plan"]
             yield event
         if plan is not None:
+            if not (plan.get("answer") or plan.get("summary") or plan.get("agent_results")):
+                # A turn that produced nothing would otherwise be replayed as a
+                # real answer; mark it honestly so the next turn sees the failure.
+                plan = {**plan, "summary": "No answer was produced this turn."}
             self.record(task, plan)
 
     def plan(self, task: str, domain: Optional[str] = None) -> DomainPlan:
@@ -330,4 +334,3 @@ class GeneralManagerAgent(ConversationMemory):
         plan = assert_plan_sql(plan, mode="act")
         executed = execute_plan(plan, plan_id=plan_id, dry_run=dry_run, confirm=confirm)
         return plan, executed
-

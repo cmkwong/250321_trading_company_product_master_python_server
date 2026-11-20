@@ -7,7 +7,8 @@ out so it can be extended and tested directly::
 
 The model node is named ``"model"`` because :mod:`core.streaming` filters token
 chunks on ``langgraph_node == "model"``; the tools node is the classic
-``ToolNode`` and the loop back is ``tools_condition``.
+``ToolNode`` and the loop back is the local ``should_continue`` (which also
+nudges a model that announces a tool call in prose without making it).
 
 Notes:
 
@@ -16,25 +17,27 @@ Notes:
 - ``ToolNode`` uses its default error handler, which is also what
   ``create_agent`` constructs; the workers already return JSON error envelopes,
   so a failing tool is surfaced as a tool message the model can read.
-- Unlike ``create_agent``'s per-call ``Send`` edge, ``tools_condition`` re-routes
-  to ``tools`` whenever the last ``AIMessage`` carries any ``tool_calls``; this
-  is only observable if a model re-emits an already-answered tool-call id, which
-  the local models do not do.
+- Unlike ``create_agent``'s per-call ``Send`` edge, ``should_continue``
+  re-routes to ``tools`` whenever the last ``AIMessage`` carries any
+  ``tool_calls``, and to ``nudge`` when the message names a tool it did not call
+  (re-routing to ``model`` once with a corrective message).
 """
 
 from __future__ import annotations
 
 from typing import Any, Optional, Sequence, Type
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, MessagesState, StateGraph
-from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.prebuilt import ToolNode
 from pydantic import BaseModel
 
 # Node names are public so streaming and tests reference the same strings.
 MODEL_NODE = "model"
 TOOLS_NODE = "tools"
 FORMAT_NODE = "format"
+NUDGE_NODE = "nudge"
+CLARIFY_NODE = "clarify"
 
 _FORMAT_INSTRUCTION = (
     "Convert your findings above into the required structured result. "
@@ -42,10 +45,30 @@ _FORMAT_INSTRUCTION = (
     "Do not invent values; use empty lists or empty strings when unknown."
 )
 
+# Marker prepended to the corrective message the ``nudge`` node injects when a
+# model writes about a tool call ("Let me use X") without actually emitting one.
+_NUDGE_PREFIX = "Reminder: you announced a tool call"
+
+# Phrases that, together with a tool name in the prose, signal the model meant
+# to call a tool but stopped at prose instead. Kept narrow so a factual mention
+# of a tool name in a JSON answer does not trigger a spurious extra round-trip.
+_INTENT_CUES = (
+    "let me",
+    "i'll",
+    "i will",
+    "use the",
+    "call the",
+    "invoke",
+    "going to call",
+    "going to use",
+    "need to use",
+)
+
 
 # Custom state class to hold structured response when using a response model.
 class _State(MessagesState):
     structured_response: Any
+    clarification: str
 
 
 def build_tool_graph(
@@ -53,15 +76,26 @@ def build_tool_graph(
     tools: Sequence[Any],
     system_prompt: str = "",
     response_model: Optional[Type[BaseModel]] = None,
+    interrupt_tools: Sequence[str] = (),
 ):
     """Compile a ReAct-style tool-calling graph for one agent.
 
     ``model`` is a LangChain chat model; ``tools`` its ``@tool`` list (may be
     empty, in which case the graph is a single model node).  ``system_prompt``,
     when non-empty, is prepended to each model call but never stored in state.
+
+    ``interrupt_tools`` names tools that, when called, stop the turn before the
+    ``format`` node runs (e.g. ``ask_user``); the turn ends and the caller
+    surfaces the question and waits for the next user message.
     """
     tools = list(tools)
     bound = model.bind_tools(tools) if tools else model
+    # Only interrupt on names that are actually bound to this graph, so a domain
+    # that does not expose ``ask_user`` (e.g. sales) never gets a dormant clarify
+    # node.
+    bound_names = {getattr(t, "name", None) for t in tools}
+    interrupt_names = {str(n) for n in (interrupt_tools or ())} & bound_names
+    interrupt_enabled = bool(response_model) and bool(interrupt_names)
 
     def call_model(state: MessagesState):
         messages = state["messages"]
@@ -95,9 +129,99 @@ def build_tool_graph(
         graph.add_edge(MODEL_NODE, end_target)
         return graph.compile()
 
+    def announced_tool(message: Any) -> Optional[str]:
+        """Return a tool name the model wrote about but did not call, else None."""
+        text = str(getattr(message, "content", "") or "").lower()
+        if not text:
+            return None
+        for tool_ in tools:
+            name = getattr(tool_, "name", None)
+            if not name:
+                continue
+            if name.lower() in text and any(cue in text for cue in _INTENT_CUES):
+                return name
+        return None
+
+    def nudge(state: MessagesState):
+        """Append a corrective message asking the model to make the announced call."""
+        name = announced_tool(state["messages"][-1])
+        return {
+            "messages": [
+                HumanMessage(
+                    content=(
+                        f"{_NUDGE_PREFIX}. You wrote that you would use the "
+                        f"`{name}` tool but did not call it. Call it now, then "
+                        f"answer with the single JSON object."
+                    )
+                )
+            ]
+        }
+
+    def clarify(state: _State):
+        """End the turn on an interrupt tool (e.g. ``ask_user``) before ``format``.
+
+        Appends a matching ``ToolMessage`` for every pending ``tool_call`` id so
+        the replayed conversation stays valid (plain-text content keeps
+        ``_collect_agent_results`` from treating them as sub-agent envelopes),
+        and stores the question for the caller to surface.
+        """
+        last = state["messages"][-1]
+        question = ""
+        tool_messages = []
+        for tc in getattr(last, "tool_calls", None) or []:
+            call_id = tc.get("id")
+            name = tc.get("name")
+            if name in interrupt_names:
+                question = str((tc.get("args") or {}).get("question") or "").strip()
+                tool_messages.append(
+                    ToolMessage(content="awaiting user input", tool_call_id=call_id, name=name)
+                )
+            else:
+                tool_messages.append(
+                    ToolMessage(
+                        content="skipped: awaiting user input", tool_call_id=call_id, name=name
+                    )
+                )
+        return {"messages": tool_messages, "clarification": question}
+
+    def should_continue(state: MessagesState):
+        """Route after the model node: tools / clarify / nudge / end.
+
+        Replaces the stock ``tools_condition`` so that a model which ends its
+        turn with prose announcing a tool call ("Let me use X") is nudged once
+        to actually make the call, instead of the graph silently ending with no
+        tool call and no JSON (the qwen failure mode this loop is built to
+        survive).  A call to an interrupt tool (``ask_user``) stops the turn
+        before the ``format`` node so the question reaches the user directly.
+        """
+        last = state["messages"][-1]
+        if getattr(last, "tool_calls", None):
+            if interrupt_enabled and any(
+                (tc.get("name") in interrupt_names)
+                for tc in getattr(last, "tool_calls", None) or []
+            ):
+                return "clarify"
+            return "tools"
+        msgs = state["messages"]
+        if (
+            len(msgs) >= 2
+            and getattr(msgs[-2], "type", None) == "human"
+            and str(getattr(msgs[-2], "content", "") or "").startswith(_NUDGE_PREFIX)
+        ):
+            # Already nudged once; let the format node / END take the result.
+            return END
+        if announced_tool(last):
+            return "nudge"
+        return END
+
+    graph.add_node(NUDGE_NODE, nudge)
     graph.add_node(TOOLS_NODE, ToolNode(tools))
-    graph.add_conditional_edges(
-        MODEL_NODE, tools_condition, {"tools": TOOLS_NODE, END: end_target}
-    )
+    path_map = {"tools": TOOLS_NODE, "nudge": NUDGE_NODE, END: end_target}
+    if interrupt_enabled:
+        graph.add_node(CLARIFY_NODE, clarify)
+        graph.add_edge(CLARIFY_NODE, END)
+        path_map["clarify"] = CLARIFY_NODE
+    graph.add_conditional_edges(MODEL_NODE, should_continue, path_map)
     graph.add_edge(TOOLS_NODE, MODEL_NODE)
+    graph.add_edge(NUDGE_NODE, MODEL_NODE)
     return graph.compile()

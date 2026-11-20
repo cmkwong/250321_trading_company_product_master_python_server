@@ -778,6 +778,202 @@ class DomainManagerGraphTests(TestCase):
             types, ["HumanMessage", "AIMessage", "ToolMessage", "AIMessage"]
         )
 
+    def test_manager_graph_has_format_node(self):
+        # The manager now forces a structured output via a ``format`` node so a
+        # model that ends with prose still yields a plan (regression for the
+        # "empty Summary after recall_shared_memory" failure).
+        from apps.core.services.AI.Agents.domains.product import manager as m
+
+        agent = m.ProductMasterAgent()
+        nodes = set(agent._get_agent().get_graph().nodes.keys())
+        self.assertIn("model", nodes)
+        self.assertIn("tools", nodes)
+        self.assertIn("format", nodes)
+
+    def test_prose_announcing_tool_is_nudged(self):
+        # A model that answers "Let me use the X tool" without emitting the call
+        # is nudged once, then makes the call instead of ending the turn.
+        from langchain_core.messages import AIMessage, HumanMessage
+        from langchain_core.tools import tool
+
+        from apps.core.services.AI.Agents.core.graph import build_tool_graph
+
+        calls = []
+
+        @tool
+        def create_thing(name: str) -> str:
+            """Create a thing by name."""
+            calls.append(name)
+            return f"created {name}"
+
+        class _Bound:
+            def __init__(self):
+                self.step = 0
+
+            def invoke(self, messages):
+                self.step += 1
+                if self.step == 1:
+                    return AIMessage(
+                        content="I can see the 62 categories. Let me use the "
+                        "`create_thing` tool to fix them."
+                    )
+                if self.step == 2:
+                    return AIMessage(
+                        content="",
+                        tool_calls=[
+                            {"name": "create_thing", "args": {"name": "attr"}, "id": "1"}
+                        ],
+                    )
+                return AIMessage(content='{"summary": "done"}')
+
+        class _FakeLLM:
+            def bind_tools(self, tools):
+                return _Bound()
+
+        graph = build_tool_graph(_FakeLLM(), [create_thing])
+        state = graph.invoke({"messages": [HumanMessage(content="hi")]})
+
+        self.assertEqual(calls, ["attr"])
+        types = [type(m).__name__ for m in state["messages"]]
+        self.assertEqual(
+            types,
+            [
+                "HumanMessage",  # user
+                "AIMessage",  # prose announcing the tool
+                "HumanMessage",  # corrective nudge
+                "AIMessage",  # the real tool call
+                "ToolMessage",  # tool result
+                "AIMessage",  # final JSON
+            ],
+        )
+
+    def test_parse_result_accepts_structured_model(self):
+        from apps.core.services.AI.Agents.core.engine import DomainPlanModel
+        from apps.core.services.AI.Agents.domains.product import manager as m
+
+        agent = m.ProductMasterAgent()
+        model = DomainPlanModel(
+            answer="3 rows", summary="found", plan=["read categories"], risks=[]
+        )
+        plan = agent._parse_result({"structured_response": model, "messages": []})
+        self.assertEqual(plan["answer"], "3 rows")
+        self.assertEqual(plan["summary"], "found")
+        self.assertEqual(plan["plan"], ["read categories"])
+
+    def test_parse_result_recovers_recalled_rows(self):
+        # Turn-2 shape: the model ended after recall_shared_memory with prose.
+        # The fallback must surface the recalled rows instead of a blank plan.
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+        from apps.core.services.AI.Agents.domains.product import manager as m
+
+        agent = m.ProductMasterAgent()
+        messages = [
+            HumanMessage(content="create attributes for these categories"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "recall_shared_memory",
+                        "args": {"key": "rows_t1_x_0"},
+                        "id": "1",
+                    }
+                ],
+            ),
+            ToolMessage(
+                content='{"ok": true, "found": 1, "facts": [{"key": "rows_t1_x_0", '
+                '"summary": "2 rows", "value": ['
+                '{"category_id": "a", "category_name": "Oven Mitts"}, '
+                '{"category_id": "b", "category_name": "Mug"}]}]}',
+                name="recall_shared_memory",
+                tool_call_id="1",
+            ),
+            AIMessage(content="I can see the 2 categories. Let me create attributes."),
+        ]
+        plan = agent._parse_result({"messages": messages})
+        self.assertIn("2 row(s)", plan["answer"])
+        self.assertIn("Oven Mitts", plan["answer"])
+        self.assertIn("read from shared memory", plan["summary"])
+
+    def test_ask_user_tool_is_plan_tool(self):
+        from apps.core.services.AI.Agents.core.plan_tools import ASK_USER_TOOL_NAME
+        from apps.core.services.AI.Agents.domains.product import manager as m
+
+        names = {getattr(t, "name", None) for t in m.PLAN_TOOLS}
+        self.assertIn(ASK_USER_TOOL_NAME, names)
+
+    def test_manager_graph_has_clarify_node(self):
+        from apps.core.services.AI.Agents.domains.product import manager as m
+
+        agent = m.ProductMasterAgent()
+        nodes = set(agent._get_agent().get_graph().nodes.keys())
+        self.assertIn("clarify", nodes)
+
+    def test_ask_user_stops_before_format(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        from langchain_core.tools import tool
+
+        from apps.core.services.AI.Agents.core.engine import DomainPlanModel
+        from apps.core.services.AI.Agents.core.graph import build_tool_graph
+
+        @tool
+        def ask_user(question: str) -> str:
+            """Ask the user a clarifying question."""
+            return ""
+
+        class _Bound:
+            def invoke(self, messages):
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "ask_user",
+                            "args": {"question": "Which category?"},
+                            "id": "1",
+                        }
+                    ],
+                )
+
+        class _FakeLLM:
+            def bind_tools(self, tools):
+                return _Bound()
+
+            def with_structured_output(self, *args, **kwargs):
+                raise AssertionError("format node must be skipped for ask_user")
+
+        graph = build_tool_graph(
+            _FakeLLM(),
+            [ask_user],
+            response_model=DomainPlanModel,
+            interrupt_tools=("ask_user",),
+        )
+        state = graph.invoke({"messages": [HumanMessage(content="hi")]})
+
+        self.assertEqual(state["clarification"], "Which category?")
+        self.assertIsNone(state.get("structured_response"))
+        self.assertEqual(type(state["messages"][-1]).__name__, "ToolMessage")
+
+    def test_parse_result_surfaces_clarification(self):
+        from apps.core.services.AI.Agents.domains.product import manager as m
+
+        agent = m.ProductMasterAgent()
+        plan = agent._parse_result({"clarification": "Which category?", "messages": []})
+        self.assertEqual(plan["answer"], "Which category?")
+        self.assertIn("Waiting for user input", plan["summary"])
+        self.assertEqual(plan["missing_data"], ["Which category?"])
+        self.assertEqual(plan["intent"], "question_for_user")
+
+    def test_parse_result_marks_question_intent(self):
+        from apps.core.services.AI.Agents.core.engine import DomainPlanModel
+        from apps.core.services.AI.Agents.domains.product import manager as m
+
+        agent = m.ProductMasterAgent()
+        model = DomainPlanModel(intent="question_for_user", answer="Pick one", summary="")
+        plan = agent._parse_result({"structured_response": model, "messages": []})
+        self.assertEqual(plan["intent"], "question_for_user")
+        self.assertEqual(plan["summary"], "Waiting for user input before continuing.")
+        self.assertEqual(plan["missing_data"], ["Pick one"])
+
     def test_mode_switch_rebuilds_graph(self):
         from apps.core.services.AI.Agents.domains.product import manager as m
 
@@ -1626,7 +1822,7 @@ class AgentGraphTests(TestCase):
         worker = ProductAttributesAgent(llm=_FakeLLM())
         state = worker._get_agent().invoke(
             {"messages": [HumanMessage(content="create a color attribute")]}
-        )store_conversationstore_conversation
+        )
 
         self.assertTrue(captured)
         self.assertIsInstance(captured[0][0], SystemMessage)
@@ -1652,7 +1848,7 @@ class AgentGraphTests(TestCase):
 
         class _FakeLLM:
             def bind_tools(self, tools):
-                return _Bound()store_conversation
+                return _Bound()
 
         worker = ProductSqlAgent(llm=_FakeLLM())
         state = worker._get_agent().invoke(
@@ -1745,6 +1941,27 @@ class AgentGraphTests(TestCase):
 class ManagerGeneralTests(TestCase):
     """Conversation memory, compaction and slash-command parsing."""
 
+    def test_recall_shared_memory_caps_rows(self):
+        import json
+
+        from apps.core.services.AI.Agents.core.store_shared_memory import (
+            SharedMemory,
+            bind_memory,
+            recall_shared_memory,
+        )
+
+        mem = SharedMemory()
+        rows = [{"category_id": f"c{i}", "category_name": f"Cat {i}"} for i in range(62)]
+        mem.put("rows_t1_x_0", "62 rows", rows, "x")
+        bind_memory(mem)
+
+        out = json.loads(recall_shared_memory.invoke({"key": "rows_t1_x_0"}))
+
+        self.assertEqual(out["found"], 1)
+        self.assertEqual(len(out["facts"][0]["value"]), 20)
+        self.assertIn("note", out["facts"][0])
+        self.assertIn("20 of 62", out["facts"][0]["note"])
+
     def test_parse_command_table(self):
         from apps.core.services.AI.Agents.core.router import parse_command
 
@@ -1828,7 +2045,7 @@ class ManagerGeneralTests(TestCase):
         self.assertIn("1. a", block)
 
     def test_render_turn_includes_answer_summary_plan(self):
-        from apps.core.services.AI.Agents.core.store_conversationconversation import render_turn
+        from apps.core.services.AI.Agents.core.store_conversation import render_turn
 
         plan = {
             "answer": "3 rows",
@@ -1869,7 +2086,7 @@ class ManagerGeneralTests(TestCase):
         self.assertIn("- assumes parent_id", text)
 
     def test_record_replays_previous_human_input_and_plan(self):
-        from apps.core.services.AI.Agents.core.store_conversationconversationconversationconversation import ConversationMemory
+        from apps.core.services.AI.Agents.core.store_conversation import ConversationMemory
 
         mem = ConversationMemory()
         mem.record("first question", {"summary": "one", "plan": ["step 1"]})
@@ -1884,7 +2101,7 @@ class ManagerGeneralTests(TestCase):
         self.assertIn("Human request: second question", mem.history()[3][1])
 
     def test_render_turn_falls_back_to_agent_results(self):
-        from apps.core.services.AI.Agents.core.store_conversationconversationconversation import render_turn
+        from apps.core.services.AI.Agents.core.store_conversation import render_turn
 
         plan = {
             "answer": "",
@@ -1946,7 +2163,7 @@ class ManagerGeneralTests(TestCase):
         self.assertIn("- 2 row(s):", text)
 
     def test_render_turn_omits_row_payloads(self):
-        from apps.core.services.AI.Agents.core.store_conversationconversation import render_turn
+        from apps.core.services.AI.Agents.core.store_conversation import render_turn
 
         plan = {
             "agent_results": [

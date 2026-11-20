@@ -128,9 +128,10 @@ def with_memory(task: str) -> str:
 
 
 @tool
-def recall_shared_memory(query: str = "", key: str = "") -> str:
+def recall_shared_memory(query: str = "", key: str = "", limit: int = 20) -> str:
     """Read results other agents already found in this conversation (table lists, earlier plans and SQLs).
     Call this BEFORE running a new SELECT. Pass `key` for an exact fact, or `query` words to search.
+    `limit` caps how many rows of a fact are returned (default 20) so the reply stays small.
     """
     mem = current_memory()
     if key:
@@ -139,20 +140,27 @@ def recall_shared_memory(query: str = "", key: str = "") -> str:
         hits = mem.search(query) if query.strip() else list(mem.facts.values())
     if not hits:
         return json.dumps({"ok": True, "found": 0, "keys": list(mem.facts)})
+    facts = []
+    for f in hits[-3:]:  # newest three
+        value = f.value
+        total = len(value) if isinstance(value, list) else None
+        truncated = total is not None and total > limit
+        if truncated:
+            value = value[:limit]
+        item = {
+            "key": f.key,
+            "source": f.source,
+            "summary": f.summary,
+            "value": value,
+        }
+        if truncated:
+            item["note"] = (
+                f"showing {limit} of {total} rows; raise `limit` or refine the "
+                f"query to read the rest"
+            )
+        facts.append(item)
     return json.dumps(
-        {
-            "ok": True,
-            "found": len(hits),
-            "facts": [
-                {
-                    "key": f.key,
-                    "source": f.source,
-                    "summary": f.summary,
-                    "value": f.value,
-                }
-                for f in hits[-3:]  # newest three
-            ],
-        },
+        {"ok": True, "found": len(hits), "facts": facts},
         ensure_ascii=False,
         default=str,
     )

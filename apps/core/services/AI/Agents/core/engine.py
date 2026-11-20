@@ -18,7 +18,9 @@ command parsing and the general supervisor live in :mod:`core.router`.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, TypedDict
+from typing import Any, Dict, List, Literal, Optional, TypedDict
+
+from pydantic import BaseModel, Field
 
 from . import guardrail as _guardrail
 from .graph import build_tool_graph
@@ -31,8 +33,10 @@ from .llm import DEFAULT_MODEL, NUM_CTX, build_llm
 from .store_conversation import ConversationMemory, render_turn
 from .store_shared_memory import bind_memory
 from .streaming import HEARTBEAT_SECONDS, stream_agent
+from .plan_tools import ASK_USER_TOOL_NAME
 from .contracts import (
     AgentResult,
+    SqlDraft,
     as_dict_list,
     as_sql_list,
     as_str_list,
@@ -53,8 +57,41 @@ class DomainPlan(TypedDict, total=False):
     sql: List[SqlStep]
     missing_data: List[str]
     risks: List[str]
+    intent: str
     agent_results: List[Dict[str, Any]]
     drafts: List[SqlStep]
+
+
+class DomainPlanModel(BaseModel):
+    """Structured output the manager graph forces via the ``format`` node.
+
+    Mirrors only the six model-authored fields of :class:`DomainPlan`.
+    ``agent_results`` and ``drafts`` are collected deterministically from the
+    tool messages in :meth:`DomainManagerAgent._parse_result`, never from the
+    model, so they are deliberately absent here (which also keeps the JSON
+    schema the local model must emit small).
+    """
+
+    answer: str = Field(
+        default="",
+        description="Direct reply for informational requests; empty string for pure change requests",
+    )
+    summary: str = Field(default="", description="One short sentence describing the outcome")
+    plan: List[str] = Field(
+        default_factory=list, description="Ordered steps performed or recommended"
+    )
+    sql: List[SqlDraft] = Field(
+        default_factory=list, description="Draft write SQL awaiting /act review"
+    )
+    missing_data: List[str] = Field(
+        default_factory=list,
+        description="Anything unresolved, failed or needing user confirmation",
+    )
+    risks: List[str] = Field(default_factory=list, description="Warnings or assumptions")
+    intent: Literal["answer", "question_for_user", "change_request"] = Field(
+        default="answer",
+        description="'question_for_user' when you must ask the user to choose or confirm before continuing",
+    )
 
 
 def _normalise_plan(plan: Any) -> DomainPlan:
@@ -75,6 +112,7 @@ def _normalise_plan(plan: Any) -> DomainPlan:
         "sql": as_sql_list(plan.get("sql")),
         "missing_data": as_str_list(plan.get("missing_data")),
         "risks": as_str_list(plan.get("risks")),
+        "intent": str(plan.get("intent") or "answer"),
         "agent_results": as_dict_list(agent_results),
         "drafts": as_sql_list(plan.get("drafts")),
     }
@@ -246,7 +284,13 @@ class DomainManagerAgent(ConversationMemory):
                 tools, prompt = self.ACT_TOOLS, self.ACT_PROMPT
             else:
                 tools, prompt = self.PLAN_TOOLS, self.PLAN_PROMPT
-            self._agent = build_tool_graph(self.llm, tools, prompt)
+            self._agent = build_tool_graph(
+                self.llm,
+                tools,
+                prompt,
+                response_model=DomainPlanModel,
+                interrupt_tools=(ASK_USER_TOOL_NAME,),
+            )
             self._agent_mode = self.mode
         return self._agent
 
@@ -354,9 +398,15 @@ class DomainManagerAgent(ConversationMemory):
             )
         else:
             lines.append(
-                "\nUse the tools that fits the request. Answer informational "
-                "requests from data; draft SQL only for change requests. You could build "
-                "any SQL statements for completion the task."
+                "\nUse the tools that fit the request. Answer informational "
+                "requests from data; draft SQL only for change requests. When you "
+                "are done, answer with the single JSON object from the system "
+                "prompt (intent, answer, summary, plan, sql, missing_data, risks) "
+                "and nothing else. Never announce a tool call you do not make in "
+                "this same turn. If you cannot continue without a decision or fact "
+                "only the user can supply (which category, which option, which "
+                "value), call `ask_user(question)` and end the turn; the user's "
+                "reply arrives next turn."
             )
         return "\n".join(lines)
 
@@ -387,53 +437,123 @@ class DomainManagerAgent(ConversationMemory):
                 row_count = int(data.get("rowCount", len(rows)))
         return row_count, rows
 
+    @staticmethod
+    def _last_recalled_rows(result: Dict[str, Any]) -> tuple:
+        """Return (rowCount, rows) from the most recent recall_shared_memory result.
+
+        When the model ends its turn right after reading shared memory (the
+        failure mode that produced a blank plan), the recalled rows are the only
+        data it had; surface them instead of an empty answer.  Only list-of-dict
+        values (row payloads) are treated as rows.
+        """
+        rows: List[Dict[str, Any]] = []
+        for message in result.get("messages", []):
+            if getattr(message, "type", None) != "tool":
+                continue
+            content = getattr(message, "content", "") or ""
+            if isinstance(content, list):
+                content = "".join(
+                    str(part) if isinstance(part, str) else str(part.get("text", ""))
+                    for part in content
+                )
+            data = extract_json_block(str(content))
+            if not isinstance(data, dict) or not data.get("ok"):
+                continue
+            facts = data.get("facts")
+            if not isinstance(facts, list):
+                continue
+            for fact in facts:
+                value = fact.get("value") if isinstance(fact, dict) else None
+                if (
+                    isinstance(value, list)
+                    and value
+                    and all(isinstance(r, dict) for r in value)
+                ):
+                    rows = value
+        return len(rows), rows
+
     # Parse the agent result into a structured DomainPlan.
     def _parse_result(self, result: Dict[str, Any]) -> DomainPlan:
         """Normalise an agent result dict into a guarded DomainPlan."""
         structured = result.get("structured_response")
-        if structured is None:
-            # Fallback: parse the last AI message as JSON.
-            messages = result.get("messages", [])
-            text = ""
-            for message in reversed(messages):
-                if getattr(message, "type", None) == "ai":
-                    content = getattr(message, "content", "") or ""
-                    if isinstance(content, list):
-                        content = "".join(
-                            (
-                                str(part)
-                                if isinstance(part, str)
-                                else str(part.get("text", ""))
-                            )
-                            for part in content
-                        )
-                    text = str(content)
-                    if text.strip():
-                        break
-            structured = extract_json_block(text)
+        if structured is not None and not isinstance(structured, dict):
+            # The graph's ``format`` node returns a Pydantic model; normalise it
+            # to a plain dict so ``_normalise_plan`` can read the fields.
+            model_dump = getattr(structured, "model_dump", None)
+            structured = model_dump() if callable(model_dump) else None
 
-        if structured is None:
-            # The model ended its turn without a JSON reply (a known qwen failure
-            # mode right after tool calls). Rebuild the answer from any rows it
-            # actually fetched instead of silently returning a blank plan.
-            row_count, rows = self._last_select_rows(result)
+        # The ``clarify`` node (ask_user) ends the turn before ``format``: the
+        # question is stored directly and must surface as an awaiting-input plan.
+        clarification = str(result.get("clarification") or "").strip()
+        if clarification:
             plan = _normalise_plan(None)
-            if rows:
-                plan["answer"] = _rows_answer(row_count, rows)
-                plan["summary"] = (
-                    f"{row_count} row(s) returned by execute_select_query."
-                )
-                plan["risks"] = [
-                    "The model produced no structured reply; the answer was rebuilt "
-                    "from the rows of the executed SELECT."
-                ]
-            else:
-                plan["risks"] = [
-                    "The model produced no structured reply and no executed SELECT "
-                    "rows were available."
-                ]
+            plan["intent"] = "question_for_user"
+            plan["answer"] = clarification
+            plan["summary"] = "Waiting for user input before continuing."
+            plan["missing_data"] = [clarification]
         else:
-            plan = _normalise_plan(structured)
+            if structured is None:
+                # Fallback: parse the last AI message as JSON.
+                messages = result.get("messages", [])
+                text = ""
+                for message in reversed(messages):
+                    if getattr(message, "type", None) == "ai":
+                        content = getattr(message, "content", "") or ""
+                        if isinstance(content, list):
+                            content = "".join(
+                                (
+                                    str(part)
+                                    if isinstance(part, str)
+                                    else str(part.get("text", ""))
+                                )
+                                for part in content
+                            )
+                        text = str(content)
+                        if text.strip():
+                            break
+                structured = extract_json_block(text)
+
+            if structured is None:
+                # The model ended its turn without a JSON reply (a known qwen failure
+                # mode right after tool calls). Rebuild the answer from any rows it
+                # actually fetched instead of silently returning a blank plan.
+                row_count, rows = self._last_select_rows(result)
+                plan = _normalise_plan(None)
+                if rows:
+                    plan["answer"] = _rows_answer(row_count, rows)
+                    plan["summary"] = (
+                        f"{row_count} row(s) returned by execute_select_query."
+                    )
+                    plan["risks"] = [
+                        "The model produced no structured reply; the answer was rebuilt "
+                        "from the rows of the executed SELECT."
+                    ]
+                else:
+                    recalled_count, recalled_rows = self._last_recalled_rows(result)
+                    if recalled_rows:
+                        plan["answer"] = _rows_answer(recalled_count, recalled_rows)
+                        plan["summary"] = (
+                            f"{recalled_count} row(s) read from shared memory."
+                        )
+                        plan["risks"] = [
+                            "The model produced no structured reply; the answer was "
+                            "rebuilt from the rows it recalled from shared memory."
+                        ]
+                    else:
+                        plan["risks"] = [
+                            "The model produced no structured reply and no executed SELECT "
+                            "rows were available."
+                        ]
+            else:
+                plan = _normalise_plan(structured)
+                if plan.get("intent") == "question_for_user":
+                    plan["summary"] = (
+                        plan.get("summary") or "Waiting for user input before continuing."
+                    )
+                    if not plan["missing_data"]:
+                        plan["missing_data"] = [
+                            plan.get("answer") or "Waiting for user input."
+                        ]
 
         plan["agent_results"], plan["drafts"] = self._collect_agent_results(result)
         for wr in plan["agent_results"]:
