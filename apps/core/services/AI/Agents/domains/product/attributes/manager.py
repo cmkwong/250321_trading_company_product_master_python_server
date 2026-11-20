@@ -70,7 +70,7 @@ class ProductAttributesAgent(ToolLoopAgent):
     def _build_human_message(self, task: str) -> str:
         return (
             "Task:\n"
-            + (task or "")
+            + self._with_memory(task or "")
             + "\n\nProduce the plan and SQL only. Do not write data; the only SQL you may execute is a read-only SELECT via `execute_select_query`."
         )
 

@@ -64,7 +64,9 @@ class ProductMasterToolTests(TestCase):
     def setUp(self):
         from apps.core.services.AI.Agents.core import plan_tools as t
         from apps.core.services.AI.Agents.core import master_api, schema_catalog
-        from apps.core.services.AI.Agents.domains.product.attributes import tools as attr_tools
+        from apps.core.services.AI.Agents.domains.product.attributes import (
+            tools as attr_tools,
+        )
 
         self.t = t
         self.attr_tools = attr_tools
@@ -232,7 +234,9 @@ class ProductMasterToolTests(TestCase):
             def post(self, url, json=None, headers=None, timeout=None):
                 return fake_post(url)
 
-        with patch.object(self.utils, "_get_session", return_value=_Session()), patch.object(
+        with patch.object(
+            self.utils, "_get_session", return_value=_Session()
+        ), patch.object(
             self.utils, "_service_headers", return_value={"Authorization": "Bearer x"}
         ):
             data = json.loads(
@@ -429,7 +433,16 @@ class ProductMasterCommandTests(TestCase):
         checker.ans = "-mp"
 
         scripted = iter(
-            ["first question", "", "/help", "/compact", "second question", "/new", "/q", "never"]
+            [
+                "first question",
+                "",
+                "/help",
+                "/compact",
+                "second question",
+                "/new",
+                "/q",
+                "never",
+            ]
         )
 
         def fake_input(prompt=""):
@@ -455,7 +468,9 @@ class AgentSqlGuardrailTests(TestCase):
         safe, risks = base.assert_draft_sql(
             [
                 {"statement": "SELECT 1;"},
-                {"statement": "INSERT INTO product_sale_prices_by_qty (id) SELECT UUID();"},
+                {
+                    "statement": "INSERT INTO product_sale_prices_by_qty (id) SELECT UUID();"
+                },
                 {"statement": "DROP TABLE product_sale_prices_by_qty;"},
                 {"statement": "INSERT INTO master_categories (id) SELECT UUID();"},
             ],
@@ -474,7 +489,9 @@ class ProductNameAgentTests(TestCase):
         import os
         import tempfile
 
-        from apps.core.services.AI.Agents.domains.product.naming.tools import _to_data_url
+        from apps.core.services.AI.Agents.domains.product.naming.tools import (
+            _to_data_url,
+        )
         from PIL import Image
 
         fd, path = tempfile.mkstemp(suffix=".png")
@@ -489,29 +506,35 @@ class ProductNameAgentTests(TestCase):
     def test_rename_parses_seo_json_without_network(self):
         from langchain_core.messages import AIMessage
 
-        from apps.core.services.AI.Agents.domains.product.naming.manager import ProductNameAgent
+        from apps.core.services.AI.Agents.domains.product.naming.manager import (
+            ProductNameAgent,
+        )
 
         class _FakeLLM:
             def invoke(self, messages):
                 return AIMessage(
-                    content=json.dumps({
-                        "source_name_cn": "宠物?��?",
-                        "plain_translation": "Pet Playpen",
-                        "seo_name": "Foldable Pet Playpen For Dogs And Cats",
-                        "short_name": "Pet Playpen",
-                        "slug": "foldable-pet-playpen-for-dogs-and-cats",
-                        "keywords": ["pet playpen", "dog fence"],
-                        "detected_attributes": {"material": "polyester"},
-                        "description": "A foldable pet playpen.",
-                        "confidence": 0.9,
-                        "missing_data": [],
-                        "risks": [],
-                    })
+                    content=json.dumps(
+                        {
+                            "source_name_cn": "宠物?��?",
+                            "plain_translation": "Pet Playpen",
+                            "seo_name": "Foldable Pet Playpen For Dogs And Cats",
+                            "short_name": "Pet Playpen",
+                            "slug": "foldable-pet-playpen-for-dogs-and-cats",
+                            "keywords": ["pet playpen", "dog fence"],
+                            "detected_attributes": {"material": "polyester"},
+                            "description": "A foldable pet playpen.",
+                            "confidence": 0.9,
+                            "missing_data": [],
+                            "risks": [],
+                        }
+                    )
                 )
 
         result = ProductNameAgent(llm=_FakeLLM()).rename(chinese_name="宠物?��?")
         self.assertTrue(result["ok"])
-        self.assertEqual(result["data"]["seo_name"], "Foldable Pet Playpen For Dogs And Cats")
+        self.assertEqual(
+            result["data"]["seo_name"], "Foldable Pet Playpen For Dogs And Cats"
+        )
         self.assertEqual(result["sql"], [])  # no product_id -> no product_names SQL
 
 
@@ -519,7 +542,9 @@ class WebResearchAgentTests(TestCase):
     def test_research_extracts_fields_and_flags_missing(self):
         from unittest.mock import patch
 
-        from apps.core.services.AI.Agents.domains.product.web_research.manager import WebResearchAgent
+        from apps.core.services.AI.Agents.domains.product.web_research.manager import (
+            WebResearchAgent,
+        )
 
         class _Resp:
             def __init__(self, content):
@@ -527,12 +552,16 @@ class WebResearchAgentTests(TestCase):
 
         class _FakeLLM:
             def invoke(self, messages):
-                return _Resp(json.dumps({
-                    "summary": "A pet product.",
-                    "fields": {"title": "Dog Bed", "price": None},
-                    "quotes": ["best seller"],
-                    "missing_fields": ["price"],
-                }))
+                return _Resp(
+                    json.dumps(
+                        {
+                            "summary": "A pet product.",
+                            "fields": {"title": "Dog Bed", "price": None},
+                            "quotes": ["best seller"],
+                            "missing_fields": ["price"],
+                        }
+                    )
+                )
 
         worker = WebResearchAgent(llm=_FakeLLM())
         with patch(
@@ -549,7 +578,9 @@ class WebResearchAgentTests(TestCase):
 
 class ProductAttributesAgentTests(TestCase):
     def test_guardrail_strips_drop_keeps_assign_insert(self):
-        from apps.core.services.AI.Agents.domains.product.attributes.manager import ProductAttributesAgent
+        from apps.core.services.AI.Agents.domains.product.attributes.manager import (
+            ProductAttributesAgent,
+        )
 
         class _Msg:
             def __init__(self, type_, content):
@@ -560,28 +591,32 @@ class ProductAttributesAgentTests(TestCase):
             "messages": [
                 _Msg(
                     "ai",
-                    json.dumps({
-                        "summary": "assign attributes",
-                        "plan": ["assign"],
-                        "sql": [
-                            {"statement": "DROP TABLE master_categories;"},
-                            {
-                                "statement": (
-                                    "INSERT INTO master_product_category_attribute_assign "
-                                    "(id, category_id, attribute_id) SELECT UUID(), 'c1', 'a1' "
-                                    "WHERE NOT EXISTS (SELECT 1);"
-                                ),
-                            },
-                        ],
-                        "missing_data": [],
-                        "risks": [],
-                    }),
+                    json.dumps(
+                        {
+                            "summary": "assign attributes",
+                            "plan": ["assign"],
+                            "sql": [
+                                {"statement": "DROP TABLE master_categories;"},
+                                {
+                                    "statement": (
+                                        "INSERT INTO master_product_category_attribute_assign "
+                                        "(id, category_id, attribute_id) SELECT UUID(), 'c1', 'a1' "
+                                        "WHERE NOT EXISTS (SELECT 1);"
+                                    ),
+                                },
+                            ],
+                            "missing_data": [],
+                            "risks": [],
+                        }
+                    ),
                 )
             ]
         }
         result = ProductAttributesAgent()._parse_result(final)
         statements = [s["statement"] for s in result["sql"]]
-        self.assertTrue(any("master_product_category_attribute_assign" in s for s in statements))
+        self.assertTrue(
+            any("master_product_category_attribute_assign" in s for s in statements)
+        )
         self.assertFalse(any("DROP" in s for s in statements))
         self.assertTrue(any("DROP" in r for r in result["risks"]))
 
@@ -592,8 +627,12 @@ class ManagerDelegationTests(TestCase):
 
         names = {t.name for t in m.PLAN_TOOLS}
         self.assertTrue(
-            {"rename_product_with_seo", "research_product_web",
-             "manage_product_attributes"} <= names
+            {
+                "rename_product_with_seo",
+                "research_product_web",
+                "manage_product_attributes",
+            }
+            <= names
         )
 
     def test_manager_does_not_expose_attribute_builders(self):
@@ -630,10 +669,20 @@ class ManagerDelegationTests(TestCase):
 
         result = {
             "messages": [
-                _ToolMsg(json.dumps({
-                    "agent": "product_sql_builder", "ok": True,
-                    "sql": [{"purpose": "p", "statement": "INSERT INTO product_sale_prices_by_qty ...;"}],
-                }))
+                _ToolMsg(
+                    json.dumps(
+                        {
+                            "agent": "product_sql_builder",
+                            "ok": True,
+                            "sql": [
+                                {
+                                    "purpose": "p",
+                                    "statement": "INSERT INTO product_sale_prices_by_qty ...;",
+                                }
+                            ],
+                        }
+                    )
+                )
             ]
         }
         agent_results, drafts = m.ProductMasterAgent._collect_agent_results(result)
@@ -749,9 +798,7 @@ class NodeServiceAccountTests(TestCase):
 
         def enc(obj):
             return (
-                base64.urlsafe_b64encode(json.dumps(obj).encode())
-                .decode()
-                .rstrip("=")
+                base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
             )
 
         header = enc({"alg": "HS256", "typ": "JWT"})
@@ -794,7 +841,9 @@ class NodeServiceAccountTests(TestCase):
             first = node_auth.get_service_token()
             second = node_auth.get_service_token()
             # A fresh login on force_refresh should mint a *different* token.
-            session.post.return_value.json.return_value["token"] = self._make_token(7200)
+            session.post.return_value.json.return_value["token"] = self._make_token(
+                7200
+            )
             refreshed = node_auth.get_service_token(force_refresh=True)
 
         self.assertEqual(first, second)
@@ -813,9 +862,13 @@ class NodeServiceAccountTests(TestCase):
         session = self._fake_session(self._make_token(3600))
         node_auth._cache.clear()
         with patch.object(
-            node_auth.config, "get",
+            node_auth.config,
+            "get",
             side_effect=lambda key, default=None: (
-                {"MASTER_API_EMAIL": "env@example.com", "MASTER_API_PASSWORD": "pw"}.get(key, default)
+                {
+                    "MASTER_API_EMAIL": "env@example.com",
+                    "MASTER_API_PASSWORD": "pw",
+                }.get(key, default)
             ),
         ), patch.object(node_auth, "_get_session", return_value=session):
             token = node_auth.get_service_token()
@@ -847,7 +900,6 @@ class NodeServiceAccountTests(TestCase):
                 node_auth.get_service_token()
         self.assertIn("NODE_AUTH_REJECTED", str(ctx.exception))
         self.assertTrue(ctx.exception.hint)
-
 
     def test_load_account_uses_first_and_last_name(self):
         from apps.core.models import NodeServiceAccount
@@ -983,18 +1035,44 @@ class ActModeTests(TestCase):
             calls.append((path, payload))
             results = [
                 {"index": 0, "verb": "SELECT", "rowCount": 1, "rows": [{"id": "c1"}]},
-                {"index": 1, "verb": "WRITE", "affectedRows": 1, "changedRows": 0, "insertId": "x"},
-                {"index": 2, "verb": "WRITE", "affectedRows": 1, "changedRows": 1, "insertId": None},
+                {
+                    "index": 1,
+                    "verb": "WRITE",
+                    "affectedRows": 1,
+                    "changedRows": 0,
+                    "insertId": "x",
+                },
+                {
+                    "index": 2,
+                    "verb": "WRITE",
+                    "affectedRows": 1,
+                    "changedRows": 1,
+                    "insertId": None,
+                },
                 {"index": 3, "verb": "DELETE", "affectedRows": 1, "info": ""},
             ]
             return {"data": {"results": results, "committed": True}}
 
-        plan = {"sql": [
-            {"purpose": "read", "statement": "SELECT * FROM master_categories LIMIT 1;"},
-            {"purpose": "insert", "statement": "INSERT INTO master_product_attributes (id, name, label) VALUES (UUID(), 'zzz', 'Z');"},
-            {"purpose": "update", "statement": "UPDATE master_categories SET name='y' WHERE id='c1';"},
-            {"purpose": "delete", "statement": "DELETE FROM master_categories WHERE id='c1';"},
-        ]}
+        plan = {
+            "sql": [
+                {
+                    "purpose": "read",
+                    "statement": "SELECT * FROM master_categories LIMIT 1;",
+                },
+                {
+                    "purpose": "insert",
+                    "statement": "INSERT INTO master_product_attributes (id, name, label) VALUES (UUID(), 'zzz', 'Z');",
+                },
+                {
+                    "purpose": "update",
+                    "statement": "UPDATE master_categories SET name='y' WHERE id='c1';",
+                },
+                {
+                    "purpose": "delete",
+                    "statement": "DELETE FROM master_categories WHERE id='c1';",
+                },
+            ]
+        }
         with patch.object(master_api, "_api_post", side_effect=fake_post):
             results = execute_plan(plan, plan_id="p1")
 
@@ -1022,24 +1100,41 @@ class ActModeTests(TestCase):
             calls.append(path)
             return {"data": {"affectedRows": 1, "changedRows": 0, "insertId": "x"}}
 
-        plan = {"sql": [
-            {"purpose": "read", "statement": "SELECT * FROM master_categories LIMIT 1;"},
-            {"purpose": "insert", "statement": "INSERT INTO master_product_attributes (id, name, label) VALUES (UUID(), 'zzz', 'Z');"},
-            {"purpose": "update", "statement": "UPDATE master_categories SET name='y' WHERE id='c1';"},
-            {"purpose": "delete", "statement": "DELETE FROM master_categories WHERE id='c1';"},
-        ]}
+        plan = {
+            "sql": [
+                {
+                    "purpose": "read",
+                    "statement": "SELECT * FROM master_categories LIMIT 1;",
+                },
+                {
+                    "purpose": "insert",
+                    "statement": "INSERT INTO master_product_attributes (id, name, label) VALUES (UUID(), 'zzz', 'Z');",
+                },
+                {
+                    "purpose": "update",
+                    "statement": "UPDATE master_categories SET name='y' WHERE id='c1';",
+                },
+                {
+                    "purpose": "delete",
+                    "statement": "DELETE FROM master_categories WHERE id='c1';",
+                },
+            ]
+        }
         with patch.object(act_tools._settings, "AI_ACT_BATCH", False):
             with patch.object(master_api, "_api_post", side_effect=fake_post):
                 results = act_tools.execute_plan(plan)
 
         self.assertEqual(len(results), 4)
         self.assertTrue(all(r["ok"] for r in results))
-        self.assertEqual(calls, [
-            master_api.SELECT_QUERY_PATH,
-            master_api.UPDATE_QUERY_PATH,
-            master_api.UPDATE_QUERY_PATH,
-            master_api.DELETE_QUERY_PATH,
-        ])
+        self.assertEqual(
+            calls,
+            [
+                master_api.SELECT_QUERY_PATH,
+                master_api.UPDATE_QUERY_PATH,
+                master_api.UPDATE_QUERY_PATH,
+                master_api.DELETE_QUERY_PATH,
+            ],
+        )
 
     def test_execute_plan_requires_confirmation_for_no_where(self):
         from unittest.mock import patch
@@ -1056,7 +1151,6 @@ class ActModeTests(TestCase):
         self.assertTrue(results[0]["needs_confirmation"])
         post.assert_not_called()
 
-
     def test_execute_plan_dry_run_batch_preview(self):
         from unittest.mock import patch
 
@@ -1064,10 +1158,19 @@ class ActModeTests(TestCase):
         from apps.core.services.AI.Agents.core.act_tools import execute_plan
 
         def fake_post(path, payload, *, label="query"):
-            return {"data": {"committed": False, "dryRun": True,
-                             "results": [{"index": 0, "verb": "WRITE", "affectedRows": 2}]}}
+            return {
+                "data": {
+                    "committed": False,
+                    "dryRun": True,
+                    "results": [{"index": 0, "verb": "WRITE", "affectedRows": 2}],
+                }
+            }
 
-        plan = {"sql": [{"statement": "UPDATE master_categories SET name='y' WHERE id='c1';"}]}
+        plan = {
+            "sql": [
+                {"statement": "UPDATE master_categories SET name='y' WHERE id='c1';"}
+            ]
+        }
         with patch.object(master_api, "_api_post", side_effect=fake_post) as post:
             results = execute_plan(plan, dry_run=True)
 
@@ -1099,9 +1202,11 @@ class ActModeTests(TestCase):
             return {"data": {"affectedRows": 2, "changedRows": 2, "insertId": None}}
 
         with patch.object(master_api, "_api_post", side_effect=fake_post) as post:
-            data = json.loads(execute_update_query.invoke(
-                {"query": "UPDATE master_categories SET name='y' WHERE id='c1';"}
-            ))
+            data = json.loads(
+                execute_update_query.invoke(
+                    {"query": "UPDATE master_categories SET name='y' WHERE id='c1';"}
+                )
+            )
 
         self.assertTrue(data["ok"])
         self.assertEqual(data["affectedRows"], 2)
@@ -1117,9 +1222,11 @@ class ActModeTests(TestCase):
             return {"data": {"affectedRows": 1, "info": ""}}
 
         with patch.object(master_api, "_api_post", side_effect=fake_post) as post:
-            data = json.loads(execute_delete_query.invoke(
-                {"query": "DELETE FROM master_categories WHERE id='c1';"}
-            ))
+            data = json.loads(
+                execute_delete_query.invoke(
+                    {"query": "DELETE FROM master_categories WHERE id='c1';"}
+                )
+            )
 
         self.assertTrue(data["ok"])
         self.assertEqual(post.call_args[0][0], master_api.DELETE_QUERY_PATH)
@@ -1132,10 +1239,14 @@ class BuildWriteSqlTests(TestCase):
         from apps.core.services.AI.Agents.core import plan_tools as t
         from apps.core.services.AI.Agents.core import master_api, schema_catalog
 
-        with patch.object(schema_catalog, "extract_table_fields", return_value={"name": {}, "id": {}}):
-            data = json.loads(t.build_update_sql.invoke(
-                {"table": "master_categories", "set_values": {"name": "x"}}
-            ))
+        with patch.object(
+            schema_catalog, "extract_table_fields", return_value={"name": {}, "id": {}}
+        ):
+            data = json.loads(
+                t.build_update_sql.invoke(
+                    {"table": "master_categories", "set_values": {"name": "x"}}
+                )
+            )
         self.assertFalse(data["ok"])
         self.assertIn("WHERE", data["error"])
 
@@ -1145,11 +1256,18 @@ class BuildWriteSqlTests(TestCase):
         from apps.core.services.AI.Agents.core import plan_tools as t
         from apps.core.services.AI.Agents.core import master_api, schema_catalog
 
-        with patch.object(schema_catalog, "extract_table_fields", return_value={"name": {}, "id": {}}):
-            data = json.loads(t.build_update_sql.invoke(
-                {"table": "master_categories", "set_values": {"name": "Cat"},
-                 "where": "id = 'c1'"}
-            ))
+        with patch.object(
+            schema_catalog, "extract_table_fields", return_value={"name": {}, "id": {}}
+        ):
+            data = json.loads(
+                t.build_update_sql.invoke(
+                    {
+                        "table": "master_categories",
+                        "set_values": {"name": "Cat"},
+                        "where": "id = 'c1'",
+                    }
+                )
+            )
         self.assertTrue(data["ok"])
         self.assertIn("UPDATE master_categories", data["sql"])
         self.assertIn("WHERE id = 'c1'", data["sql"])
@@ -1160,10 +1278,14 @@ class BuildWriteSqlTests(TestCase):
         from apps.core.services.AI.Agents.core import plan_tools as t
         from apps.core.services.AI.Agents.core import master_api, schema_catalog
 
-        with patch.object(schema_catalog, "extract_table_fields", return_value={"name": {}}):
-            data = json.loads(t.build_insert_sql.invoke(
-                {"table": "master_categories", "values": {"bogus": "x"}}
-            ))
+        with patch.object(
+            schema_catalog, "extract_table_fields", return_value={"name": {}}
+        ):
+            data = json.loads(
+                t.build_insert_sql.invoke(
+                    {"table": "master_categories", "values": {"bogus": "x"}}
+                )
+            )
         self.assertFalse(data["ok"])
         self.assertIn("bogus", data["error"])
 
@@ -1181,7 +1303,8 @@ class WebToolTests(TestCase):
         from apps.core.services.AI.Agents.core import plan_tools as t
 
         with patch.object(
-            t.config, "get",
+            t.config,
+            "get",
             side_effect=lambda k, d=None: {"AI_WEB_SEARCH_PROVIDER": "none"}.get(k, d),
         ):
             data = json.loads(t.search_web.invoke({"query": "pets"}))
@@ -1194,17 +1317,17 @@ class WebToolTests(TestCase):
         from apps.core.services.AI.Agents.core import plan_tools as t
 
         html = (
-            '<html><body>'
+            "<html><body>"
             '<div class="result">'
             '<a class="result__a" href="//duckduckgo.com/l/?uddg='
             'https%3A%2F%2Fexample.com%2Fpets">Example Pets</a>'
             '<a class="result__snippet">A page about pets.</a>'
-            '</div>'
+            "</div>"
             '<div class="result result--ad">'
             '<a class="result__a" href="//duckduckgo.com/l/?uddg='
             'https%3A%2F%2Fads.com">Ad</a>'
-            '</div>'
-            '</body></html>'
+            "</div>"
+            "</body></html>"
         )
 
         class _Resp:
@@ -1283,14 +1406,18 @@ class SchemaCatalogTests(TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             self._write_schema(tmp_dir)
-            with patch.object(schema_catalog, "SCHEMA_DIR", type(schema_catalog.SCHEMA_DIR)(tmp_dir)):
+            with patch.object(
+                schema_catalog, "SCHEMA_DIR", type(schema_catalog.SCHEMA_DIR)(tmp_dir)
+            ):
                 catalog = schema_catalog.load_schema_catalog(reload=True)
 
         fields = catalog.get("master_categories")
         self.assertIsNotNone(fields)
         self.assertEqual(fields["id"]["type"], "VARCHAR(36)")
         self.assertTrue(fields["id"]["primaryKey"])
-        self.assertEqual(fields["parent_id"]["references"]["table"], "master_categories")
+        self.assertEqual(
+            fields["parent_id"]["references"]["table"], "master_categories"
+        )
         self.assertEqual(fields["parent_id"]["references"]["field"], "id")
         self.assertNotIn("references", fields)
         self.assertNotIn("constraints", fields)
@@ -1303,7 +1430,9 @@ class SchemaCatalogTests(TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             self._write_schema(tmp_dir)
-            with patch.object(schema_catalog, "SCHEMA_DIR", type(schema_catalog.SCHEMA_DIR)(tmp_dir)):
+            with patch.object(
+                schema_catalog, "SCHEMA_DIR", type(schema_catalog.SCHEMA_DIR)(tmp_dir)
+            ):
                 schema_catalog.load_schema_catalog(reload=True)
                 text = schema_catalog.render_schema_catalog(["master_categories"])
 
@@ -1342,12 +1471,22 @@ class SqlBuilderAgentTests(TestCase):
             "answer": "3 categories",
             "summary": "anti-join",
             "sql": [
-                {"purpose": "lookup", "statement": "SELECT c.name FROM master_categories c;", "verification": ""},
-                {"purpose": "bad", "statement": "UPDATE master_categories SET name='x' WHERE id='1';", "verification": ""},
+                {
+                    "purpose": "lookup",
+                    "statement": "SELECT c.name FROM master_categories c;",
+                    "verification": "",
+                },
+                {
+                    "purpose": "bad",
+                    "statement": "UPDATE master_categories SET name='x' WHERE id='1';",
+                    "verification": "",
+                },
             ],
             "tables_used": ["master_categories"],
         }
-        result = worker._parse_result({"messages": [self._ai_message(json.dumps(payload))]})
+        result = worker._parse_result(
+            {"messages": [self._ai_message(json.dumps(payload))]}
+        )
 
         self.assertTrue(result["ok"])
         statements = [s["statement"] for s in result["sql"]]
@@ -1361,7 +1500,9 @@ class SqlBuilderAgentTests(TestCase):
         )
 
         worker = ProductSqlAgent.__new__(ProductSqlAgent)
-        query_json = json.dumps({"ok": True, "query": "SELECT 1", "rowCount": 1, "rows": [{"1": 1}]})
+        query_json = json.dumps(
+            {"ok": True, "query": "SELECT 1", "rowCount": 1, "rows": [{"1": 1}]}
+        )
         payload = {
             "answer": "one row",
             "summary": "s",
@@ -1369,7 +1510,12 @@ class SqlBuilderAgentTests(TestCase):
             "tables_used": [],
         }
         result = worker._parse_result(
-            {"messages": [self._ai_message(json.dumps(payload)), self._tool_message(query_json)]}
+            {
+                "messages": [
+                    self._ai_message(json.dumps(payload)),
+                    self._tool_message(query_json),
+                ]
+            }
         )
 
         self.assertTrue(result["executed"])
@@ -1385,11 +1531,21 @@ class SqlBuilderAgentTests(TestCase):
         payload = {
             "answer": "a",
             "summary": "s",
-            "sql": [{"purpose": "p", "statement": "SELECT * FROM master_invoice_types;", "verification": ""}],
+            "sql": [
+                {
+                    "purpose": "p",
+                    "statement": "SELECT * FROM master_invoice_types;",
+                    "verification": "",
+                }
+            ],
             "tables_used": [],
         }
-        result = worker._parse_result({"messages": [self._ai_message(json.dumps(payload))]})
-        self.assertTrue(any("outside AI_QUERY_TABLES" in m for m in result["missing_data"]))
+        result = worker._parse_result(
+            {"messages": [self._ai_message(json.dumps(payload))]}
+        )
+        self.assertTrue(
+            any("outside AI_QUERY_TABLES" in m for m in result["missing_data"])
+        )
 
     def test_parse_result_without_json_reports_error(self):
         from apps.core.services.AI.Agents.domains.product.sql.manager import (
@@ -1397,18 +1553,24 @@ class SqlBuilderAgentTests(TestCase):
         )
 
         worker = ProductSqlAgent.__new__(ProductSqlAgent)
-        result = worker._parse_result({"messages": [self._ai_message("just some prose, no JSON here")]})
+        result = worker._parse_result(
+            {"messages": [self._ai_message("just some prose, no JSON here")]}
+        )
         self.assertFalse(result["ok"])
         self.assertIn("error", result)
 
     def test_tables_in_sql_extracts_from_and_join(self):
-        from apps.core.services.AI.Agents.domains.product.sql.manager import _tables_in_sql
+        from apps.core.services.AI.Agents.domains.product.sql.manager import (
+            _tables_in_sql,
+        )
 
         tables = _tables_in_sql(
             "SELECT c.name FROM master_categories c "
             "LEFT JOIN master_product_category_attribute_assign a ON a.category_id = c.id"
         )
-        self.assertEqual(tables, ["master_categories", "master_product_category_attribute_assign"])
+        self.assertEqual(
+            tables, ["master_categories", "master_product_category_attribute_assign"]
+        )
 
     def test_build_product_sql_tool_is_registered(self):
         from apps.core.services.AI.Agents.domains.product import manager as m
@@ -1464,14 +1626,12 @@ class AgentGraphTests(TestCase):
         worker = ProductAttributesAgent(llm=_FakeLLM())
         state = worker._get_agent().invoke(
             {"messages": [HumanMessage(content="create a color attribute")]}
-        )
+        )store_conversationstore_conversation
 
         self.assertTrue(captured)
         self.assertIsInstance(captured[0][0], SystemMessage)
         self.assertIn(ATTRIBUTE_SYSTEM_PROMPT, captured[0][0].content)
-        self.assertFalse(
-            any(isinstance(m, SystemMessage) for m in state["messages"])
-        )
+        self.assertFalse(any(isinstance(m, SystemMessage) for m in state["messages"]))
 
     def test_sql_builder_agent_injects_system_prompt(self):
         from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -1479,7 +1639,9 @@ class AgentGraphTests(TestCase):
         from apps.core.services.AI.Agents.domains.product.sql.manager import (
             ProductSqlAgent,
         )
-        from apps.core.services.AI.Agents.domains.product.sql.prompts import _system_prompt
+        from apps.core.services.AI.Agents.domains.product.sql.prompts import (
+            _system_prompt,
+        )
 
         captured = []
 
@@ -1490,7 +1652,7 @@ class AgentGraphTests(TestCase):
 
         class _FakeLLM:
             def bind_tools(self, tools):
-                return _Bound()
+                return _Bound()store_conversation
 
         worker = ProductSqlAgent(llm=_FakeLLM())
         state = worker._get_agent().invoke(
@@ -1501,9 +1663,7 @@ class AgentGraphTests(TestCase):
         self.assertIsInstance(captured[0][0], SystemMessage)
         # The formatted prompt embeds the executable-table index and core schemas.
         self.assertIn(_system_prompt(), captured[0][0].content)
-        self.assertFalse(
-            any(isinstance(m, SystemMessage) for m in state["messages"])
-        )
+        self.assertFalse(any(isinstance(m, SystemMessage) for m in state["messages"]))
 
     def test_sql_builder_agent_parses_tool_messages(self):
         # The graph's ToolNode writes type="tool" messages; _parse_result's
@@ -1539,9 +1699,6 @@ class AgentGraphTests(TestCase):
         )
         self.assertTrue(result["executed"])
         self.assertEqual(len(result["queries"]), 1)
-
-
-
 
     def test_name_agent_graph_has_single_model_node(self):
         from apps.core.services.AI.Agents.domains.product.naming.manager import (
@@ -1582,10 +1739,7 @@ class AgentGraphTests(TestCase):
         self.assertTrue(captured)
         self.assertIsInstance(captured[0][0], SystemMessage)
         self.assertEqual(captured[0][0].content, NAME_SYSTEM_PROMPT)
-        self.assertFalse(
-            any(isinstance(m, SystemMessage) for m in state["messages"])
-        )
-
+        self.assertFalse(any(isinstance(m, SystemMessage) for m in state["messages"]))
 
 
 class ManagerGeneralTests(TestCase):
@@ -1621,12 +1775,16 @@ class ManagerGeneralTests(TestCase):
             ("message", "plan", "sales", "show quotations"),
         )
         cmd = parse_command("@product prices")
-        self.assertEqual((cmd.name, cmd.domain, cmd.text), ("message", "product", "prices"))
+        self.assertEqual(
+            (cmd.name, cmd.domain, cmd.text), ("message", "product", "prices")
+        )
         cmd = parse_command("/act")
         self.assertEqual((cmd.name, cmd.mode, cmd.text), ("message", "act", ""))
 
     def test_compact_replaces_history_with_summary(self):
-        from apps.core.services.AI.Agents.core.memory import ConversationMemory
+        from apps.core.services.AI.Agents.core.store_conversation import (
+            ConversationMemory,
+        )
 
         class _FakeLLM:
             def invoke(self, messages):
@@ -1652,13 +1810,13 @@ class ManagerGeneralTests(TestCase):
         self.assertFalse(mem.compact()["compacted"])
 
     def test_compact_noop_when_already_minimal(self):
-        from apps.core.services.AI.Agents.core.memory import ConversationMemory
+        from apps.core.services.AI.Agents.core.store_conversation import ConversationMemory
 
         mem = ConversationMemory()
         self.assertFalse(mem.compact()["compacted"])
 
     def test_record_stores_rendered_plan(self):
-        from apps.core.services.AI.Agents.core.memory import ConversationMemory
+        from apps.core.services.AI.Agents.core.store_conversation import ConversationMemory
 
         mem = ConversationMemory()
         mem.record("do x", {"summary": "did", "plan": ["a"], "sql": [], "risks": []})
@@ -1670,7 +1828,7 @@ class ManagerGeneralTests(TestCase):
         self.assertIn("1. a", block)
 
     def test_render_turn_includes_answer_summary_plan(self):
-        from apps.core.services.AI.Agents.core.memory import render_turn
+        from apps.core.services.AI.Agents.core.store_conversationconversation import render_turn
 
         plan = {
             "answer": "3 rows",
@@ -1711,7 +1869,7 @@ class ManagerGeneralTests(TestCase):
         self.assertIn("- assumes parent_id", text)
 
     def test_record_replays_previous_human_input_and_plan(self):
-        from apps.core.services.AI.Agents.core.memory import ConversationMemory
+        from apps.core.services.AI.Agents.core.store_conversationconversationconversationconversation import ConversationMemory
 
         mem = ConversationMemory()
         mem.record("first question", {"summary": "one", "plan": ["step 1"]})
@@ -1726,7 +1884,7 @@ class ManagerGeneralTests(TestCase):
         self.assertIn("Human request: second question", mem.history()[3][1])
 
     def test_render_turn_falls_back_to_agent_results(self):
-        from apps.core.services.AI.Agents.core.memory import render_turn
+        from apps.core.services.AI.Agents.core.store_conversationconversationconversation import render_turn
 
         plan = {
             "answer": "",
@@ -1788,7 +1946,7 @@ class ManagerGeneralTests(TestCase):
         self.assertIn("- 2 row(s):", text)
 
     def test_render_turn_omits_row_payloads(self):
-        from apps.core.services.AI.Agents.core.memory import render_turn
+        from apps.core.services.AI.Agents.core.store_conversationconversation import render_turn
 
         plan = {
             "agent_results": [
@@ -1818,7 +1976,7 @@ class ManagerGeneralTests(TestCase):
         self.assertIn("62 row(s)", text)
 
     def test_render_turn_dedupes_missing_data_and_risks(self):
-        from apps.core.services.AI.Agents.core.memory import render_turn
+        from apps.core.services.AI.Agents.core.store_conversation import render_turn
 
         plan = {
             "missing_data": ["dup"],
@@ -1840,7 +1998,7 @@ class ManagerGeneralTests(TestCase):
     def test_render_turn_respects_max_chars(self):
         from unittest.mock import patch
 
-        from apps.core.services.AI.Agents.core.memory import render_turn
+        from apps.core.services.AI.Agents.core.store_conversation import render_turn
 
         plan = {"summary": "x" * 5000}
         with patch.dict("os.environ", {"AI_TURN_RENDER_MAX_CHARS": "100"}):
@@ -1849,18 +2007,12 @@ class ManagerGeneralTests(TestCase):
         self.assertLessEqual(len(text), 100 + len("\n… (turn truncated)"))
 
     def test_reset_clears_messages(self):
-        from apps.core.services.AI.Agents.core.memory import ConversationMemory
+        from apps.core.services.AI.Agents.core.store_conversation import ConversationMemory
 
         mem = ConversationMemory()
         mem.record("a", {"summary": "b"})
         mem.reset()
         self.assertEqual(mem.messages, [])
-
-
-
-
-
-
 
 
 class GeneralRoutingTests(TestCase):
@@ -1956,8 +2108,11 @@ class GuardrailTests(TestCase):
     def test_multi_statement_rejected(self):
         from apps.core.services.AI.Agents.core import guardrail
 
-        plan = {"sql": [{"statement": "SELECT 1; DELETE FROM master_categories;"}],
-                "drafts": [], "risks": []}
+        plan = {
+            "sql": [{"statement": "SELECT 1; DELETE FROM master_categories;"}],
+            "drafts": [],
+            "risks": [],
+        }
         cleaned = guardrail.assert_plan_sql(plan, mode="plan")
         self.assertEqual(cleaned["sql"], [])
         self.assertTrue(any("multiple" in r for r in cleaned["risks"]))
@@ -1974,8 +2129,11 @@ class GuardrailTests(TestCase):
     def test_delete_without_where_rejected_in_act(self):
         from apps.core.services.AI.Agents.core import guardrail
 
-        plan = {"sql": [{"statement": "DELETE FROM master_categories;"}],
-                "drafts": [], "risks": []}
+        plan = {
+            "sql": [{"statement": "DELETE FROM master_categories;"}],
+            "drafts": [],
+            "risks": [],
+        }
         cleaned = guardrail.assert_plan_sql(plan, mode="act")
         self.assertEqual(cleaned["sql"], [])
         self.assertTrue(any("WHERE" in r for r in cleaned["risks"]))
@@ -1983,8 +2141,13 @@ class GuardrailTests(TestCase):
     def test_update_capped_with_limit_in_act(self):
         from apps.core.services.AI.Agents.core import guardrail
 
-        plan = {"sql": [{"statement": "UPDATE master_categories SET name='y' WHERE id='c1';"}],
-                "drafts": [], "risks": []}
+        plan = {
+            "sql": [
+                {"statement": "UPDATE master_categories SET name='y' WHERE id='c1';"}
+            ],
+            "drafts": [],
+            "risks": [],
+        }
         cleaned = guardrail.assert_plan_sql(plan, mode="act")
         self.assertIn("LIMIT", cleaned["sql"][0]["statement"])
 
@@ -2004,17 +2167,13 @@ class GuardrailTests(TestCase):
     def test_comments_rejected(self):
         from apps.core.services.AI.Agents.core import guardrail
 
-        decision = guardrail.validate_statement(
-            "SELECT 1; -- sneaky", mode="plan"
-        )
+        decision = guardrail.validate_statement("SELECT 1; -- sneaky", mode="plan")
         self.assertFalse(decision.ok)
 
     def test_string_semicolon_is_not_multi_statement(self):
         from apps.core.services.AI.Agents.core import guardrail
 
-        decision = guardrail.validate_statement(
-            "SELECT 'a;b' AS x;", mode="plan"
-        )
+        decision = guardrail.validate_statement("SELECT 'a;b' AS x;", mode="plan")
         self.assertTrue(decision.ok)
 
 
@@ -2078,20 +2237,31 @@ class ToolSchemaTests(TestCase):
         from unittest.mock import patch
 
         from apps.core.services.AI.Agents.domains.sales.tools import build_sales_sql
-        from apps.core.services.AI.Agents.domains.product.sql.manager import ProductSqlAgent
+        from apps.core.services.AI.Agents.domains.product.sql.manager import (
+            ProductSqlAgent,
+        )
 
         seen = {}
 
         def fake_plan(self, question, tables=None, execute=True):
             seen["tables"] = tables
             seen["execute"] = execute
-            return {"agent": "sales_sql_builder", "ok": True, "sql": [],
-                    "summary": "ok", "missing_data": [], "risks": []}
+            return {
+                "agent": "sales_sql_builder",
+                "ok": True,
+                "sql": [],
+                "summary": "ok",
+                "missing_data": [],
+                "risks": [],
+            }
 
         with patch.object(ProductSqlAgent, "plan", fake_plan):
             build_sales_sql.invoke(
-                {"question": "q", "tables": "sales_quotations, master_currencies",
-                 "execute": "false"}
+                {
+                    "question": "q",
+                    "tables": "sales_quotations, master_currencies",
+                    "execute": "false",
+                }
             )
 
         self.assertEqual(seen["tables"], ["sales_quotations", "master_currencies"])
@@ -2286,13 +2456,19 @@ class TracingTurnSpanTests(TestCase):
                 self.ended = True
 
         @contextmanager
-        def fake_trace(name, run_type="chain", inputs=None, tags=None,
-                       metadata=None, **kwargs):
+        def fake_trace(
+            name, run_type="chain", inputs=None, tags=None, metadata=None, **kwargs
+        ):
             run = _FakeRun()
-            runs.append({
-                "name": name, "inputs": inputs, "tags": tags,
-                "metadata": metadata, "run": run,
-            })
+            runs.append(
+                {
+                    "name": name,
+                    "inputs": inputs,
+                    "tags": tags,
+                    "metadata": metadata,
+                    "run": run,
+                }
+            )
             yield run
 
         return (
@@ -2319,9 +2495,12 @@ class TracingTurnSpanTests(TestCase):
                 return {
                     "messages": [
                         *inp["messages"],
-                        _Msg("ai", json.dumps(
-                            {"summary": "done", "plan": ["step"], "risks": []}
-                        )),
+                        _Msg(
+                            "ai",
+                            json.dumps(
+                                {"summary": "done", "plan": ["step"], "risks": []}
+                            ),
+                        ),
                     ]
                 }
 
@@ -2413,13 +2592,19 @@ class ConversationThreadTests(TestCase):
                 self.ended = True
 
         @contextmanager
-        def fake_trace(name, run_type="chain", inputs=None, tags=None,
-                       metadata=None, **kwargs):
+        def fake_trace(
+            name, run_type="chain", inputs=None, tags=None, metadata=None, **kwargs
+        ):
             run = _FakeRun()
-            runs.append({
-                "name": name, "inputs": inputs, "tags": tags,
-                "metadata": metadata, "run": run,
-            })
+            runs.append(
+                {
+                    "name": name,
+                    "inputs": inputs,
+                    "tags": tags,
+                    "metadata": metadata,
+                    "run": run,
+                }
+            )
             yield run
 
         return (
@@ -2472,13 +2657,13 @@ class ConversationThreadTests(TestCase):
         from apps.core.services.AI.Agents.domains.product import manager as p
 
         agent = p.ProductMasterAgent(conversation_id="conv-abc")
-        self.assertEqual(agent._run_identity("stream")["metadata"]["session_id"], "conv-abc")
         self.assertEqual(
-            agent._turn_config()["metadata"]["session_id"], "conv-abc"
+            agent._run_identity("stream")["metadata"]["session_id"], "conv-abc"
         )
+        self.assertEqual(agent._turn_config()["metadata"]["session_id"], "conv-abc")
 
     def test_reset_rotates_conversation_id(self):
-        from apps.core.services.AI.Agents.core.memory import ConversationMemory
+        from apps.core.services.AI.Agents.core.store_conversation import ConversationMemory
 
         mem = ConversationMemory()
         first = mem.conversation_id
@@ -2505,5 +2690,3 @@ class ConversationThreadTests(TestCase):
         list(agent.stream("three"))
 
         self.assertEqual([len(c) for c in calls], [0, 2, 4])
-
-

@@ -25,7 +25,7 @@ from apps.core import config
 
 from .engine import DomainPlan, assert_plan_sql
 from .llm import DEFAULT_MODEL, NUM_CTX, build_llm
-from .memory import ConversationMemory
+from .store_conversation import ConversationMemory
 from .contracts import canonical_digest, extract_json_block
 from .act_tools import execute_plan
 

@@ -18,7 +18,7 @@ from codes.utils.paramModel import command_check, params_check
 def _stream_turn(agent, task, domain=None):
     """Stream one turn of a running general-agent conversation.
 
-    The agent owns the conversation memory, so follow-up questions keep their
+    The agent owns the conversation store_conversation, so follow-up questions keep their
     context automatically.  Returns the guarded plan, or ``None`` on failure.
 
     Module-level on purpose: ``codes/main.py`` calls every method on
@@ -62,16 +62,24 @@ def _interactive_repl(checker, agent, prompt, title):
     checker.COMMAND_HIT = False
 
     allow_act = str(config.get("AI_ALLOW_ACT", "0")).strip().lower() in (
-        "1", "true", "yes",
+        "1",
+        "true",
+        "yes",
     )
     dry_run = str(config.get("AI_ACT_DRY_RUN", "1")).strip().lower() in (
-        "1", "true", "yes",
+        "1",
+        "true",
+        "yes",
     )
 
     print(f"\n=== {title} agent ===")
     print("Type a request; the conversation continues until you type /q.")
-    print("/q quit  |  /new reset context  |  /compact summarise  |  /dry on  |  /live off")
-    print("Prefix /plan (default) or /act to execute this turn; /product or /sales to force a domain.\n")
+    print(
+        "/q quit  |  /new reset context  |  /compact summarise  |  /dry on  |  /live off"
+    )
+    print(
+        "Prefix /plan (default) or /act to execute this turn; /product or /sales to force a domain.\n"
+    )
 
     while True:
         try:
@@ -108,8 +116,10 @@ def _interactive_repl(checker, agent, prompt, title):
         if cmd.name == "compact":
             info = agent.compact(force=True)
             if info.get("compacted"):
-                print(f"[compact] {info['before']} -> {info['after']} messages "
-                      f"({info['words']} words)")
+                print(
+                    f"[compact] {info['before']} -> {info['after']} messages "
+                    f"({info['words']} words)"
+                )
             else:
                 print("[compact] nothing to compact (already minimal)")
             continue
@@ -463,6 +473,7 @@ class CommandChecker:
     @command_check(["mp"])
     def product_master(self, **params):
         from apps.core.services.AI.Agents.core.router import GeneralManagerAgent
+
         return _interactive_repl(
             self,
             GeneralManagerAgent(pinned="product"),
@@ -473,6 +484,7 @@ class CommandChecker:
     @command_check(["mg", "general"])
     def general_manager(self, **params):
         from apps.core.services.AI.Agents.core.router import GeneralManagerAgent
+
         return _interactive_repl(
             self,
             GeneralManagerAgent(),

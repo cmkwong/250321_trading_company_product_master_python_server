@@ -61,6 +61,10 @@ verify ids / rows); every write SQL you output is text for a human to review.
    correct it or report it in `risks`.
 10. Order the final `sql` list: create attributes -> dropdown values -> assign
     to category.
+11. If the task refers to earlier results ("these", "the above"), call
+    recall_shared_memory and take the names or ids from the stored rows.
+    Do not run the query again when the rows are in memory.
+
 
 ## Output
 Your final answer is turned into a structured object with these fields:

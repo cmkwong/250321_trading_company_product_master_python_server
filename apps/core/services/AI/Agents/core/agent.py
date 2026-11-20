@@ -11,10 +11,16 @@ conversation memory and guardrails.
 from __future__ import annotations
 
 from typing import Any, List, Optional, Type
+from langgraph.func import task
 from pydantic import BaseModel
 
 from .graph import build_tool_graph
 from .llm import DEFAULT_MODEL, build_llm
+from .store_shared_memory import (
+    MEMORY_PROMPT,
+    recall_shared_memory,
+    with_memory,
+)
 
 
 class ToolLoopAgent:
@@ -28,6 +34,7 @@ class ToolLoopAgent:
     TOOLS = ()
     SYSTEM_PROMPT = ""
     RESPONSE_MODEL: Optional[Type[BaseModel]] = None
+    USE_SHARED_MEMORY = True  # new
     DEFAULT_MODEL_NAME = DEFAULT_MODEL
     DEFAULT_RECURSION_LIMIT = 25
 
@@ -51,13 +58,22 @@ class ToolLoopAgent:
     def _get_agent(self):
         """Compile (once) the ``model -> tools -> model`` loop."""
         if self._agent is None:
+            tools = list(self.TOOLS)
+            prompt = self.SYSTEM_PROMPT
+            if self.USE_SHARED_MEMORY:
+                tools.append(recall_shared_memory)
+                prompt = prompt + MEMORY_PROMPT
             self._agent = build_tool_graph(
                 self.llm,
-                self.TOOLS,
-                self.SYSTEM_PROMPT,
+                tools,
+                prompt,
                 response_model=self.RESPONSE_MODEL,
             )
         return self._agent
+
+    def _with_memory(self, task: str) -> str:
+        """Put the shared-memory digest above the task (no-op when the store is empty)."""
+        return with_memory(task) if self.USE_SHARED_MEMORY else task
 
     def _structured(self, state: dict) -> Optional[dict]:
         """

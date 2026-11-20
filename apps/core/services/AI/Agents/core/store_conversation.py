@@ -1,4 +1,4 @@
-"""Conversation memory shared by every manager agent.
+"""Conversation store_conversation shared by every manager agent.
 
 ``ConversationMemory`` holds the transcript as ``("human", text)`` /
 ``("ai", text)`` pairs: each turn is recorded as the user's request and a JSON
@@ -22,8 +22,11 @@ from apps.core import config
 
 from .contracts import as_dict_list, as_sql_list, as_str_list
 from .llm import build_llm
+from .store_shared_memory import SharedMemory
 
-if TYPE_CHECKING:  # type annotations only; avoids an engine <-> memory cycle
+if (
+    TYPE_CHECKING
+):  # type annotations only; avoids an engine <-> store_conversation cycle
     from .engine import DomainPlan
 
 
@@ -182,6 +185,7 @@ def render_turn(task: str, plan: "DomainPlan") -> str:
     if query_lines:
         lines.append("Queries:")
         lines.extend(query_lines)
+        lines.append("(full rows are in shared memory: use recall_shared_memory)")
 
     missing = _merged(
         plan.get("missing_data"), *[w.get("missing_data") for w in workers]
@@ -223,6 +227,7 @@ class ConversationMemory:
     def __init__(self, conversation_id: Optional[str] = None) -> None:
         self.messages: List[Any] = []
         self.compactions: int = 0
+        self.shared: SharedMemory = SharedMemory()
         # One id per running conversation; shared with the domain managers so
         # every turn traces into the same LangSmith thread.  ``/new`` rotates it.
         self.conversation_id: str = conversation_id or str(uuid.uuid4())
@@ -234,6 +239,7 @@ class ConversationMemory:
         LangSmith thread instead of appending to the cleared one.
         """
         self.messages = []
+        self.shared.clear()
         self.conversation_id = str(uuid.uuid4())
 
     def history(self) -> List[Any]:

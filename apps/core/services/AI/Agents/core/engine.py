@@ -12,7 +12,7 @@ This is the real home of the cross-domain turn engine that used to live inside
   each domain's tools and prompts.
 
 Domain managers live in ``domains.product`` and ``domains.sales`` and subclass
-``DomainManagerAgent``.  The conversation memory lives in :mod:`core.memory`;
+``DomainManagerAgent``.  The conversation memory lives in :mod:`core.store_conversation`;
 command parsing and the general supervisor live in :mod:`core.router`.
 """
 
@@ -28,7 +28,8 @@ from .guardrail import (
 )  # noqa: F401  (re-exports)
 from . import tracing
 from .llm import DEFAULT_MODEL, NUM_CTX, build_llm
-from .memory import ConversationMemory, render_turn
+from .store_conversation import ConversationMemory, render_turn
+from .store_shared_memory import bind_memory
 from .streaming import HEARTBEAT_SECONDS, stream_agent
 from .contracts import (
     AgentResult,
@@ -92,7 +93,8 @@ def _row_label(row: Any) -> str:
         if row.get(key) not in (None, ""):
             return str(row[key])
     for key, val in row.items():
-        if str(key).lower() not in ("id",) and val not in (None, ""):
+        k = str(key).lower()
+        if k != "id" and not k.endswith("_id") and val not in (None, ""):
             return str(val)
     return str(row)
 
@@ -135,9 +137,7 @@ def format_plan(
     if plan.get("missing_data"):
         lines.append("\nMissing data:")
         lines.extend(f"  - {item}" for item in plan["missing_data"])
-    agent_results = (
-        plan.get("agent_results") or plan.get("worker_results") or []
-    )
+    agent_results = plan.get("agent_results") or plan.get("worker_results") or []
     if agent_results:
         for wr in agent_results:
             status = "executed" if wr.get("executed") else "NOT executed"
@@ -312,6 +312,9 @@ class DomainManagerAgent(ConversationMemory):
     def _finalize_turn(self, result: Dict[str, Any], start: int) -> Dict[str, Any]:
         """Parse + render one turn's result into its plan and summary text."""
         plan = self._parse_result(self._turn_messages(result, start))
+        # Ingest the parsed plan into shared memory for later retrieval and tracking.
+        self.shared.turn += 1
+        self.shared.ingest_plan(plan)
         return {"plan": plan, "text": format_plan(plan)}
 
     def _build_human_message(
@@ -325,6 +328,10 @@ class DomainManagerAgent(ConversationMemory):
     ) -> str:
         """Build the human-readable message to send to the agent."""
         lines = ["Task:", task or ""]
+        digest = self.shared.digest()
+        if digest:
+            lines.append("\nShared memory digest:")
+            lines.append("\n" + digest)
         if links:
             lines.append("\nProduct links (1688):")
             lines.extend(f"  {i + 1}. {link}" for i, link in enumerate(links))
@@ -514,6 +521,10 @@ class DomainManagerAgent(ConversationMemory):
         context.  The plan is built from this turn's messages only.
         """
         agent = self._get_agent()
+
+        # Bind the shared memory for this turn so it can be accessed by the agent.
+        bind_memory(self.shared)
+
         prior = list(self.messages if history is None else history)
         ident = self._run_identity("plan")
         with tracing.turn_span(
@@ -566,6 +577,10 @@ class DomainManagerAgent(ConversationMemory):
         (both otherwise produce no events and read as a hang).
         """
         agent = self._get_agent()
+
+        # Bind the shared memory for this turn so it can be accessed by the agent.
+        bind_memory(self.shared)
+
         prior = list(self.messages if history is None else history)
         inp = {
             "messages": [
