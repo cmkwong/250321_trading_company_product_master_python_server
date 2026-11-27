@@ -18,6 +18,7 @@ from apps.core.services.AI.Agents.core.contracts import (
     extract_json_block,
 )
 from apps.core.services.AI.Agents.core.llm import message_text
+from apps.core.services.AI.Agents.core.llm import build_usage_call
 
 from apps.core.services.AI.Agents.domains.product.web_research.prompts import (
     WEB_SYSTEM_PROMPT,
@@ -90,13 +91,18 @@ class WebResearchAgent(ToolLoopAgent):
             )
 
         try:
-            text = message_text(
-                self.llm.invoke(
-                    [
-                        SystemMessage(content=WEB_SYSTEM_PROMPT),
-                        HumanMessage(content=user),
-                    ]
-                )
+            response = self.llm.invoke(
+                [
+                    SystemMessage(content=WEB_SYSTEM_PROMPT),
+                    HumanMessage(content=user),
+                ]
+            )
+            text = message_text(response)
+            usage_call = build_usage_call(
+                response,
+                model=self.llm,
+                agent="web_research",
+                node="model",
             )
         except Exception as exc:  # noqa: BLE001
             return {
@@ -124,6 +130,7 @@ class WebResearchAgent(ToolLoopAgent):
             "missing_fields": missing,
             "sources": sources,
             "risks": risks,
+            "context_usage_calls": [usage_call] if usage_call else [],
         }
 
 

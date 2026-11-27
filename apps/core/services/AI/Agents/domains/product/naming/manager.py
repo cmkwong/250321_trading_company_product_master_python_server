@@ -19,7 +19,9 @@ from apps.core.services.AI.Agents.core.contracts import (
 )
 from apps.core.services.AI.Agents.core.llm import VISION_MODEL, build_llm, message_text
 
-from apps.core.services.AI.Agents.domains.product.naming.prompts import NAME_SYSTEM_PROMPT
+from apps.core.services.AI.Agents.domains.product.naming.prompts import (
+    NAME_SYSTEM_PROMPT,
+)
 from apps.core.services.AI.Agents.domains.product.naming.tools import (
     _build_product_name_sql,
     _to_data_url,
@@ -134,6 +136,7 @@ class ProductNameAgent(ToolLoopAgent):
             "sql": sql,
             "missing_data": missing,
             "risks": risks,
+            "context_usage_calls": list(state.get("usage_calls") or []),
         }
 
 

@@ -15,16 +15,17 @@ from codes.utils import paramModel, timeModel, fileModel, inputModel, printModel
 from codes.utils.paramModel import command_check, params_check
 
 
+def _format_token_count(value):
+    count = int(value or 0)
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.1f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}K"
+    return str(count)
+
+
 def _stream_turn(agent, task, domain=None):
-    """Stream one turn of a running general-agent conversation.
-
-    The agent owns the conversation store_conversation, so follow-up questions keep their
-    context automatically.  Returns the guarded plan, or ``None`` on failure.
-
-    Module-level on purpose: ``codes/main.py`` calls every method on
-    ``CommandChecker`` with no arguments while looking for a command match, so
-    an undecorated helper method here would be invoked as a command.
-    """
+    """Stream one turn and print model output plus context-window usage."""
     plan = None
     try:
         for event in agent.stream(task, domain=domain):
@@ -32,6 +33,19 @@ def _stream_turn(agent, task, domain=None):
                 print(event["text"], end="", flush=True)
             elif event["type"] == "status":
                 print(f"\n[{event['text']}]", flush=True)
+            elif event["type"] == "context_usage":
+                used = _format_token_count(event.get("used_tokens"))
+                maximum = _format_token_count(event.get("max_context_tokens"))
+                percent = event.get("usage_percent", 0)
+                exact = "" if event.get("exact") else " (metadata unavailable)"
+                print(
+                    f"\n[Context Window] {used} / {maximum} tokens ({percent}%){exact}"
+                )
+                reserved = int(event.get("reserved_response_tokens") or 0)
+                if reserved:
+                    print(
+                        f"[Reserved for response] {_format_token_count(reserved)} tokens"
+                    )
             elif event["type"] == "error":
                 print(f"\n[ERROR] {event['error']}", flush=True)
                 return None

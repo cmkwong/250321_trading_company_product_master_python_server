@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 from apps.core import config
 
 from .engine import DomainPlanModel, assert_plan_sql
-from .llm import DEFAULT_MODEL, NUM_CTX, build_llm
+from .llm import DEFAULT_MODEL, NUM_CTX, build_llm, build_usage_call, usage_summary
 from .store_conversation import ConversationMemory
 from .contracts import canonical_digest, extract_json_block, plan_dict
 from .act_tools import execute_plan
@@ -181,12 +181,14 @@ class GeneralManagerAgent(ConversationMemory):
         self._managers: Dict[str, Any] = {}
         self.last_domain: str = pinned or "product"
         self.last_plan: Optional[DomainPlanModel] = None
+        self._last_router_usage: List[Dict[str, Any]] = []
 
     def reset(self) -> None:
         """Forget the conversation and the last plan (agents stay loaded)."""
         super().reset()
         self.last_plan = None
         self.last_domain = self.pinned or "product"
+        self._last_router_usage = []
         # super().reset() rotated conversation_id; push it onto any already-built
         # domain managers so their next turns land in the new LangSmith thread.
         for manager in self._managers.values():
@@ -227,6 +229,7 @@ class GeneralManagerAgent(ConversationMemory):
     # -- routing ------------------------------------------------------------
     def classify(self, task: str) -> str:
         """Pick the domain for a request (explicit overrides skip this)."""
+        self._last_router_usage = []
         if self.pinned:
             return self.pinned
         if self.router == "keyword":
@@ -240,6 +243,11 @@ class GeneralManagerAgent(ConversationMemory):
                     ("human", f"Recent conversation:\n{recent}\n\nNew request: {task}"),
                 ]
             )
+            call = build_usage_call(
+                response, model=self.llm, agent="router", node="classify"
+            )
+            if call:
+                self._last_router_usage = [call]
             data = extract_json_block(str(getattr(response, "content", "") or ""))
             domain = str((data or {}).get("domain", "")).strip().lower()
             if domain in self.DOMAINS:
@@ -278,12 +286,7 @@ class GeneralManagerAgent(ConversationMemory):
         return None
 
     def stream(self, task: str, domain: Optional[str] = None):
-        """Run one turn through the routed domain manager, yielding events.
-
-        Emits the same ``status``/``token``/``plan``/``error`` events as the
-        domain managers, prefixed by a ``status`` naming the chosen domain.  The
-        finished turn is recorded into the shared conversation memory.
-        """
+        """Run a routed turn and emit one final context-usage summary."""
         if not str(task).strip():
             yield {"type": "status", "text": "empty request"}
             return
@@ -294,15 +297,27 @@ class GeneralManagerAgent(ConversationMemory):
         yield {"type": "status", "text": f"domain: {domain}"}
         yield {"type": "status", "text": f"history: {len(self.messages)} message(s)"}
         plan: Optional[DomainPlanModel] = None
+        usage_calls: List[Dict[str, Any]] = list(self._last_router_usage)
         for event in sub.stream(task, history=self.history()):
+            if event["type"] == "context_usage":
+                usage_calls.extend(event.get("calls") or [])
+                continue
             if event["type"] == "plan":
                 plan = event["plan"]
+                plan_data = plan_dict(plan)
+                for result in plan_data.get("agent_results", []):
+                    if isinstance(result, dict):
+                        usage_calls.extend(result.get("context_usage_calls") or [])
+                yield usage_summary(usage_calls)
             yield event
         if plan is not None:
-            if not (plan.get("answer") or plan.get("summary") or plan.get("agent_results")):
-                # A turn that produced nothing would otherwise be replayed as a
-                # real answer; mark it honestly so the next turn sees the failure.
-                plan = {**plan_dict(plan), "summary": "No answer was produced this turn."}
+            if not (
+                plan.get("answer") or plan.get("summary") or plan.get("agent_results")
+            ):
+                plan = {
+                    **plan_dict(plan),
+                    "summary": "No answer was produced this turn.",
+                }
             self.record(task, plan)
 
     def plan(self, task: str, domain: Optional[str] = None) -> DomainPlanModel:

@@ -824,7 +824,11 @@ class DomainManagerGraphTests(TestCase):
                     return AIMessage(
                         content="",
                         tool_calls=[
-                            {"name": "create_thing", "args": {"name": "attr"}, "id": "1"}
+                            {
+                                "name": "create_thing",
+                                "args": {"name": "attr"},
+                                "id": "1",
+                            }
                         ],
                     )
                 return AIMessage(content='{"summary": "done"}')
@@ -971,7 +975,9 @@ class DomainManagerGraphTests(TestCase):
         from apps.core.services.AI.Agents.domains.product import manager as m
 
         agent = m.ProductMasterAgent()
-        model = DomainPlanModel(intent="question_for_user", answer="Pick one", summary="")
+        model = DomainPlanModel(
+            intent="question_for_user", answer="Pick one", summary=""
+        )
         plan = agent._parse_result({"structured_response": model, "messages": []})
         self.assertEqual(plan["intent"], "question_for_user")
         self.assertEqual(plan["summary"], "Waiting for user input before continuing.")
@@ -1874,15 +1880,15 @@ class AgentGraphTests(TestCase):
         worker = ProductSqlAgent.__new__(ProductSqlAgent)
 
         class _Tool:
-            type = "tool"
+            def __init__(self, content):
+                self.type = "tool"
 
             def __init__(self, content):
                 self.content = content
 
         class _Ai:
-            type = "ai"
-
             def __init__(self, content):
+                self.type = "ai"
                 self.content = content
 
         query_json = json.dumps(
@@ -1954,7 +1960,9 @@ class ManagerGeneralTests(TestCase):
         )
 
         mem = SharedMemory()
-        rows = [{"category_id": f"c{i}", "category_name": f"Cat {i}"} for i in range(62)]
+        rows = [
+            {"category_id": f"c{i}", "category_name": f"Cat {i}"} for i in range(62)
+        ]
         mem.put("rows_t1_x_0", "62 rows", rows, "x")
         bind_memory(mem)
 
@@ -2030,13 +2038,17 @@ class ManagerGeneralTests(TestCase):
         self.assertFalse(mem.compact()["compacted"])
 
     def test_compact_noop_when_already_minimal(self):
-        from apps.core.services.AI.Agents.core.store_conversation import ConversationMemory
+        from apps.core.services.AI.Agents.core.store_conversation import (
+            ConversationMemory,
+        )
 
         mem = ConversationMemory()
         self.assertFalse(mem.compact()["compacted"])
 
     def test_record_stores_rendered_plan(self):
-        from apps.core.services.AI.Agents.core.store_conversation import ConversationMemory
+        from apps.core.services.AI.Agents.core.store_conversation import (
+            ConversationMemory,
+        )
 
         mem = ConversationMemory()
         mem.record("do x", {"summary": "did", "plan": ["a"], "sql": [], "risks": []})
@@ -2104,9 +2116,10 @@ class ManagerGeneralTests(TestCase):
         self.assertIn("INSERT INTO master_categories", text)
         self.assertNotIn("Drafts (not executed):", text)
 
-
     def test_record_replays_previous_human_input_and_plan(self):
-        from apps.core.services.AI.Agents.core.store_conversation import ConversationMemory
+        from apps.core.services.AI.Agents.core.store_conversation import (
+            ConversationMemory,
+        )
 
         mem = ConversationMemory()
         mem.record("first question", {"summary": "one", "plan": ["step 1"]})
@@ -2244,7 +2257,9 @@ class ManagerGeneralTests(TestCase):
         self.assertLessEqual(len(text), 100 + len("\n… (turn truncated)"))
 
     def test_reset_clears_messages(self):
-        from apps.core.services.AI.Agents.core.store_conversation import ConversationMemory
+        from apps.core.services.AI.Agents.core.store_conversation import (
+            ConversationMemory,
+        )
 
         mem = ConversationMemory()
         mem.record("a", {"summary": "b"})
@@ -2476,7 +2491,10 @@ class DomainPlanModelTests(TestCase):
         self.assertEqual(plan_dict(None), {})
 
     def test_assert_plan_sql_accepts_model(self):
-        from apps.core.services.AI.Agents.core.engine import DomainPlanModel, assert_plan_sql
+        from apps.core.services.AI.Agents.core.engine import (
+            DomainPlanModel,
+            assert_plan_sql,
+        )
 
         model = DomainPlanModel(sql=[{"statement": "SELECT 1;"}])
         cleaned = assert_plan_sql(model, mode="plan")
@@ -2494,7 +2512,9 @@ class DomainPlanModelTests(TestCase):
                     "agent": "product_sql_builder",
                     "ok": True,
                     "summary": "drafted",
-                    "sql": [{"statement": "INSERT INTO product_sale_prices_by_qty ...;"}],
+                    "sql": [
+                        {"statement": "INSERT INTO product_sale_prices_by_qty ...;"}
+                    ],
                 }
             )
 
@@ -2503,7 +2523,9 @@ class DomainPlanModelTests(TestCase):
             {"structured_response": {"summary": "s", "sql": []}, "messages": [_Tool()]}
         )
         self.assertEqual(plan["sql"], [])
-        self.assertEqual(plan["agent_results"][0]["sql"][0]["statement"].split()[0], "INSERT")
+        self.assertEqual(
+            plan["agent_results"][0]["sql"][0]["statement"].split()[0], "INSERT"
+        )
 
 
 class PlanStoreTests(TestCase):
@@ -2958,7 +2980,9 @@ class ConversationThreadTests(TestCase):
         self.assertEqual(agent._turn_config()["metadata"]["session_id"], "conv-abc")
 
     def test_reset_rotates_conversation_id(self):
-        from apps.core.services.AI.Agents.core.store_conversation import ConversationMemory
+        from apps.core.services.AI.Agents.core.store_conversation import (
+            ConversationMemory,
+        )
 
         mem = ConversationMemory()
         first = mem.conversation_id
@@ -2985,3 +3009,160 @@ class ConversationThreadTests(TestCase):
         list(agent.stream("three"))
 
         self.assertEqual([len(c) for c in calls], [0, 2, 4])
+
+
+class ContextUsageTests(TestCase):
+    def test_extract_usage_prefers_langchain_metadata(self):
+        from langchain_core.messages import AIMessage
+
+        from apps.core.services.AI.Agents.core.llm import extract_usage
+
+        message = AIMessage(
+            content="ok",
+            usage_metadata={
+                "input_tokens": 12500,
+                "output_tokens": 240,
+                "total_tokens": 12740,
+            },
+            response_metadata={
+                "prompt_eval_count": 99999,
+                "eval_count": 999,
+            },
+        )
+
+        self.assertEqual(
+            extract_usage(message),
+            {"input_tokens": 12500, "output_tokens": 240, "total_tokens": 12740},
+        )
+
+    def test_extract_usage_supports_ollama_metadata(self):
+        from langchain_core.messages import AIMessage
+
+        from apps.core.services.AI.Agents.core.llm import extract_usage
+
+        message = AIMessage(
+            content="ok",
+            response_metadata={"prompt_eval_count": 2048, "eval_count": 64},
+        )
+
+        self.assertEqual(
+            extract_usage(message),
+            {"input_tokens": 2048, "output_tokens": 64, "total_tokens": 2112},
+        )
+
+    def test_usage_summary_uses_peak_input_not_call_sum(self):
+        from apps.core.services.AI.Agents.core.llm import usage_summary
+
+        calls = [
+            {
+                "input_tokens": 10000,
+                "output_tokens": 100,
+                "max_context_tokens": 32768,
+                "model": "a",
+            },
+            {
+                "input_tokens": 24000,
+                "output_tokens": 200,
+                "max_context_tokens": 32768,
+                "model": "a",
+            },
+            {
+                "input_tokens": 18000,
+                "output_tokens": 300,
+                "max_context_tokens": 32768,
+                "model": "a",
+            },
+        ]
+
+        summary = usage_summary(calls)
+
+        self.assertEqual(summary["used_tokens"], 24000)
+        self.assertEqual(summary["output_tokens"], 600)
+        self.assertEqual(summary["remaining_context_tokens"], 8768)
+        self.assertEqual(summary["usage_percent"], 73.2)
+        self.assertTrue(summary["exact"])
+
+    def test_general_manager_aggregates_domain_and_subagent_usage(self):
+        from apps.core.services.AI.Agents.core.router import GeneralManagerAgent
+
+        class _Sub:
+            def stream(self, task, history=None):
+                yield {
+                    "type": "context_usage",
+                    "calls": [
+                        {
+                            "input_tokens": 12000,
+                            "output_tokens": 120,
+                            "max_context_tokens": 32768,
+                            "model": "mimo-v2.6",
+                        }
+                    ],
+                }
+                yield {
+                    "type": "plan",
+                    "plan": {
+                        "summary": "ok",
+                        "sql": [],
+                        "agent_results": [
+                            {
+                                "agent": "product_sql_builder",
+                                "context_usage_calls": [
+                                    {
+                                        "input_tokens": 24000,
+                                        "output_tokens": 40,
+                                        "max_context_tokens": 32768,
+                                        "model": "mimo-v2.6",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    "text": "Summary: ok",
+                }
+
+        agent = GeneralManagerAgent(pinned="product")
+        agent._last_router_usage = [
+            {
+                "input_tokens": 3000,
+                "output_tokens": 10,
+                "max_context_tokens": 32768,
+                "model": "mimo-v2.6",
+            }
+        ]
+        agent._managers["product"] = _Sub()
+
+        events = list(agent.stream("check context usage"))
+        usage_events = [e for e in events if e.get("type") == "context_usage"]
+
+        self.assertEqual(len(usage_events), 1)
+        usage = usage_events[0]
+        self.assertEqual(usage["used_tokens"], 24000)
+        self.assertEqual(usage["model_calls"], 2)
+        self.assertEqual(usage["remaining_context_tokens"], 8768)
+
+    def test_tool_loop_invoke_attaches_context_usage_calls(self):
+        from apps.core.services.AI.Agents.core.agent import ToolLoopAgent
+
+        class _FakeRunner:
+            def invoke(self, payload, config=None):
+                return {
+                    "messages": payload.get("messages", []),
+                    "usage_calls": [
+                        {
+                            "input_tokens": 1024,
+                            "output_tokens": 64,
+                            "total_tokens": 1088,
+                            "max_context_tokens": 32768,
+                            "model": "mimo-v2.6",
+                        }
+                    ],
+                }
+
+        class _FakeAgent(ToolLoopAgent):
+            def _get_agent(self):
+                return _FakeRunner()
+
+        agent = _FakeAgent()
+        result = agent._invoke([("human", "hello")])
+        self.assertIn("context_usage_calls", result)
+        self.assertEqual(result["context_usage_calls"][0]["input_tokens"], 1024)

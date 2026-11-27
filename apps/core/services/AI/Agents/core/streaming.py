@@ -19,7 +19,7 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from . import tracing
-from .llm import chunk_text
+from .llm import chunk_text, usage_summary
 
 # How long stream_agent() waits for the next agent event before emitting a
 # "waiting for model..." heartbeat, so a slow prefill / tool call doesn't read
@@ -98,9 +98,12 @@ def stream_agent(
         idle_since = time.monotonic()
         if kind == "done":
             payload = payload or {}
+            state = payload.get("state", {})
+            calls = state.get("usage_calls", []) if isinstance(state, dict) else []
+            yield usage_summary(calls)
             yield {
                 "type": "_done",
-                "state": payload.get("state", {}),
+                "state": state,
                 "final": payload.get("final", {}),
             }
             return
@@ -126,4 +129,3 @@ def stream_agent(
                 yield {"type": "token", "text": text}
         else:  # "values": full state snapshot (already captured in _produce)
             continue
-

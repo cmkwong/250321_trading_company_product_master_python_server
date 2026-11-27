@@ -65,12 +65,16 @@ class ProductSqlAgent(ToolLoopAgent):
 
     def _build_llm(self):
         return build_llm(
-            self.model, temperature=self.temperature, num_ctx=settings.SQL_BUILDER_NUM_CTX
+            self.model,
+            temperature=self.temperature,
+            num_ctx=settings.SQL_BUILDER_NUM_CTX,
         )
 
     def _get_agent(self):
         if self._agent is None:
-            self._agent = build_tool_graph(self.llm, SQL_BUILDER_TOOLS, _system_prompt())
+            self._agent = build_tool_graph(
+                self.llm, SQL_BUILDER_TOOLS, _system_prompt()
+            )
         return self._agent
 
     def _build_human_message(
@@ -254,6 +258,11 @@ class ProductSqlAgent(ToolLoopAgent):
         norm["agent"] = "product_sql_builder"
         norm["ok"] = True
         norm["execute_requested"] = execute
+        calls = list(
+            result.get("context_usage_calls") or result.get("usage_calls") or []
+        )
+        if calls:
+            norm["context_usage_calls"] = calls
         return norm
 
     def _ensure_executed(self, norm: Dict[str, Any]) -> Dict[str, Any]:
@@ -336,5 +345,3 @@ def build_product_sql(
     except Exception as exc:  # noqa: BLE001
         result = {"agent": "product_sql_builder", "ok": False, "error": str(exc)}
     return contracts.dump_agent_result(result)
-
-

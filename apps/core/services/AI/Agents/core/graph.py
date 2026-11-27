@@ -25,12 +25,15 @@ Notes:
 
 from __future__ import annotations
 
-from typing import Any, Optional, Sequence, Type
+from typing import Annotated, Any, Dict, List, Optional, Sequence, Type
+from operator import add
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from pydantic import BaseModel
+
+from .llm import build_usage_call
 
 # Node names are public so streaming and tests reference the same strings.
 MODEL_NODE = "model"
@@ -69,6 +72,7 @@ _INTENT_CUES = (
 class _State(MessagesState):
     structured_response: Any
     clarification: str
+    usage_calls: Annotated[List[Dict[str, Any]], add]
 
 
 def build_tool_graph(
@@ -78,16 +82,7 @@ def build_tool_graph(
     response_model: Optional[Type[BaseModel]] = None,
     interrupt_tools: Sequence[str] = (),
 ):
-    """Compile a ReAct-style tool-calling graph for one agent.
-
-    ``model`` is a LangChain chat model; ``tools`` its ``@tool`` list (may be
-    empty, in which case the graph is a single model node).  ``system_prompt``,
-    when non-empty, is prepended to each model call but never stored in state.
-
-    ``interrupt_tools`` names tools that, when called, stop the turn before the
-    ``format`` node runs (e.g. ``ask_user``); the turn ends and the caller
-    surfaces the question and waits for the next user message.
-    """
+    """Compile a ReAct-style tool-calling graph with token-usage capture."""
     tools = list(tools)
     bound = model.bind_tools(tools) if tools else model
     # Only interrupt on names that are actually bound to this graph, so a domain
@@ -96,26 +91,50 @@ def build_tool_graph(
     bound_names = {getattr(t, "name", None) for t in tools}
     interrupt_names = {str(n) for n in (interrupt_tools or ())} & bound_names
     interrupt_enabled = bool(response_model) and bool(interrupt_names)
+    agent_name = str(getattr(model, "model", None) or "agent")
 
     def call_model(state: MessagesState):
         messages = state["messages"]
         if system_prompt:
             messages = [SystemMessage(content=system_prompt), *messages]
-        return {"messages": [bound.invoke(messages)]}
+        response = bound.invoke(messages)
+        call = build_usage_call(
+            response, model=model, agent=agent_name, node=MODEL_NODE
+        )
+        return {
+            "messages": [response],
+            **({"usage_calls": [call]} if call else {}),
+        }
 
     def format_result(state: _State):
         msgs = [*state["messages"], HumanMessage(content=_FORMAT_INSTRUCTION)]
         if system_prompt:
             msgs = [SystemMessage(content=system_prompt), *msgs]
         try:
-            out = model.with_structured_output(
-                response_model, method="json_schema"
+            raw = model.with_structured_output(
+                response_model, method="json_schema", include_raw=True
             ).invoke(msgs)
-        except Exception:  # noqa: BLE001 - model lacks structured output
-            return {"structured_response": None}  # caller falls back to JSON parsing
-        return {"structured_response": out}
+            out = raw.get("parsed") if isinstance(raw, dict) else raw
+            raw_message = raw.get("raw") if isinstance(raw, dict) else None
+            call = build_usage_call(
+                raw_message, model=model, agent=agent_name, node=FORMAT_NODE
+            )
+        except TypeError:
+            try:
+                out = model.with_structured_output(
+                    response_model, method="json_schema"
+                ).invoke(msgs)
+                call = None
+            except Exception:  # noqa: BLE001
+                return {"structured_response": None}
+        except Exception:  # noqa: BLE001
+            return {"structured_response": None}
+        return {
+            "structured_response": out,
+            **({"usage_calls": [call]} if call else {}),
+        }
 
-    graph = StateGraph(_State if response_model else MessagesState)
+    graph = StateGraph(_State)
     graph.add_node(MODEL_NODE, call_model)
     graph.add_edge(START, MODEL_NODE)
     end_target = END

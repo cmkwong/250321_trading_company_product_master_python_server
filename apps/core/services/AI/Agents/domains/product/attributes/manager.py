@@ -110,6 +110,11 @@ class ProductAttributesAgent(ToolLoopAgent):
         norm["risks"] = list(norm["risks"]) + risks
         norm["agent"] = "product_attributes"
         norm["ok"] = True
+        calls = list(
+            result.get("context_usage_calls") or result.get("usage_calls") or []
+        )
+        if calls:
+            norm["context_usage_calls"] = calls
         return norm
 
     def plan(self, task: str) -> Dict[str, Any]:

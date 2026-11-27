@@ -89,9 +89,17 @@ class ToolLoopAgent:
             return out
         return None
 
+    def _with_usage(self, result: dict, state: dict) -> dict:
+        """Attach graph usage records without changing the public result contract."""
+        calls = list(state.get("usage_calls") or []) if isinstance(state, dict) else []
+        if calls:
+            return {**result, "context_usage_calls": calls}
+        return result
+
     def _invoke(self, messages: List[Any]) -> Any:
         """Run the loop with this agent's recursion limit."""
-        return self._get_agent().invoke(
+        state = self._get_agent().invoke(
             {"messages": messages},
             config={"recursion_limit": self.recursion_limit},
         )
+        return self._with_usage(state, state)
