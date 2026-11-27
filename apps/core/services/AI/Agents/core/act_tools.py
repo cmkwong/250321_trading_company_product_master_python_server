@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 from langchain_core.tools import tool
 
 from . import settings as _settings
-from .contracts import MasterApiError, _tool_error
+from .contracts import MasterApiError, _tool_error, plan_dict
 from . import guardrail as _guardrail
 from . import master_api, sql as sqlguard
 from .plan_tools import execute_select_query
@@ -94,7 +94,7 @@ _ROUTE = {
 
 # Execute the approved SQL plan either in batch or sequentially.
 def execute_plan(
-    plan: Dict[str, Any],
+    plan: Any,
     *,
     plan_id: Optional[str] = None,
     dry_run: bool = False,
@@ -105,9 +105,10 @@ def execute_plan(
     The plan is re-checked against the single guardrail (act policy) immediately
     before execution, then either posted as ONE transactional batch to the Node
     server (``AI_ACT_BATCH``, the default) or executed sequentially per statement.
-    ``plan['drafts']`` is never executed.
+    Only ``plan['sql']`` is ever executed.
     """
-    if not isinstance(plan, dict):
+    plan = plan_dict(plan)
+    if not plan:
         return []
     plan = _guardrail.assert_plan_sql(plan, mode="act")
     steps = plan.get("sql", [])[: _settings.AI_ACT_MAX_STATEMENTS]

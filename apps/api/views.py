@@ -7,11 +7,13 @@ logic lives in :mod:`apps.core.services` / :mod:`apps.core.operations`.
 
 import json
 import uuid
+from datetime import date, datetime
 
 from django.core.cache import cache
 from django.http import JsonResponse, StreamingHttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
+from pydantic import BaseModel
 
 from apps.core import commands as registry
 from apps.core import config
@@ -34,6 +36,17 @@ def _json_body(request):
         return json.loads(request.body or b"{}")
     except json.JSONDecodeError:
         return {}
+
+
+def _json_default(obj):
+    """Make non-native types JSON-safe for the NDJSON event streams."""
+    if isinstance(obj, BaseModel):
+        return obj.model_dump(exclude_none=True)
+    if isinstance(obj, (set, frozenset)):
+        return list(obj)
+    if isinstance(obj, (date, datetime)):
+        return obj.isoformat()
+    return str(obj)
 
 
 # Coerce raw request values to the expected Python types.
@@ -181,7 +194,7 @@ def manager_product(request):
             def events():
                 agent = ProductMasterAgent(mode="plan")
                 for event in agent.stream(str(task), links, images):
-                    yield json.dumps(event, ensure_ascii=False) + "\n"
+                    yield json.dumps(event, ensure_ascii=False, default=_json_default) + "\n"
 
             response = StreamingHttpResponse(
                 events(),

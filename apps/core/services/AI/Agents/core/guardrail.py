@@ -25,7 +25,7 @@ from .settings import (
     AI_ACT_MAX_AFFECTED_ROWS,
     WRITE_ALLOWED_TABLES,
 )
-from .contracts import as_sql_list
+from .contracts import as_sql_list, plan_dict
 
 try:  # sqlglot is a declared dependency; fall back to a regex scanner if absent.
     import sqlglot
@@ -319,15 +319,16 @@ def filter_sql(
 
 # Plan-mode guardrails for SQL statements.
 def assert_plan_sql(
-    plan: Dict[str, Any], *, mode: str = "plan", allow_delete_all: Optional[bool] = None
+    plan: Any, *, mode: str = "plan", allow_delete_all: Optional[bool] = None
 ) -> Dict[str, Any]:
-    """Enforce the guardrail on a plan's ``sql`` (allowlist) and ``drafts``.
+    """Enforce the guardrail on a plan's ``sql`` (allowlist).
 
-    ``drafts`` are worker proposals and are checked with an advisory table policy
-    (a worker may legitimately draft ``product_sale_prices_by_qty``, which
-    is not a write-allowed table).  ``sql`` is what ``/act`` executes, so it is
-    checked against ``WRITE_ALLOWED_TABLES`` and, in act mode, capped with LIMIT.
+    ``sql`` is what ``/act`` executes, so it is checked against
+    ``WRITE_ALLOWED_TABLES`` and, in act mode, capped with LIMIT.  Accepts a
+    :class:`~core.engine.DomainPlanModel` or a plain dict and always returns a
+    plain dict (the mutation/wire format).
     """
+    plan = plan_dict(plan)
     mode = "act" if str(mode).lower() == "act" else "plan"
     append_limit = AI_ACT_MAX_AFFECTED_ROWS if mode == "act" else None
 
@@ -338,17 +339,10 @@ def assert_plan_sql(
         append_limit=append_limit,
         allow_delete_all=allow_delete_all,
     )
-    safe_drafts, skipped_drafts, risks_drafts = filter_sql(
-        plan.get("drafts"),
-        mode=mode,
-        table_policy="advisory",
-        allow_delete_all=allow_delete_all,
-    )
 
     plan["sql"] = safe_sql
-    plan["drafts"] = safe_drafts
-    plan["skipped_sql"] = skipped_sql + skipped_drafts
-    plan["risks"] = list(plan.get("risks", [])) + risks_sql + risks_drafts
+    plan["skipped_sql"] = skipped_sql
+    plan["risks"] = list(plan.get("risks", [])) + risks_sql
     return plan
 
 

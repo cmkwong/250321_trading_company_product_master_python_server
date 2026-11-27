@@ -23,10 +23,10 @@ from typing import Any, Dict, List, Optional
 
 from apps.core import config
 
-from .engine import DomainPlan, assert_plan_sql
+from .engine import DomainPlanModel, assert_plan_sql
 from .llm import DEFAULT_MODEL, NUM_CTX, build_llm
 from .store_conversation import ConversationMemory
-from .contracts import canonical_digest, extract_json_block
+from .contracts import canonical_digest, extract_json_block, plan_dict
 from .act_tools import execute_plan
 
 # Leading /plan or /act command token (only honoured at the start of the text,
@@ -180,7 +180,7 @@ class GeneralManagerAgent(ConversationMemory):
         )
         self._managers: Dict[str, Any] = {}
         self.last_domain: str = pinned or "product"
-        self.last_plan: Optional[DomainPlan] = None
+        self.last_plan: Optional[DomainPlanModel] = None
 
     def reset(self) -> None:
         """Forget the conversation and the last plan (agents stay loaded)."""
@@ -293,7 +293,7 @@ class GeneralManagerAgent(ConversationMemory):
         sub = self._manager(domain)
         yield {"type": "status", "text": f"domain: {domain}"}
         yield {"type": "status", "text": f"history: {len(self.messages)} message(s)"}
-        plan: Optional[DomainPlan] = None
+        plan: Optional[DomainPlanModel] = None
         for event in sub.stream(task, history=self.history()):
             if event["type"] == "plan":
                 plan = event["plan"]
@@ -302,12 +302,12 @@ class GeneralManagerAgent(ConversationMemory):
             if not (plan.get("answer") or plan.get("summary") or plan.get("agent_results")):
                 # A turn that produced nothing would otherwise be replayed as a
                 # real answer; mark it honestly so the next turn sees the failure.
-                plan = {**plan, "summary": "No answer was produced this turn."}
+                plan = {**plan_dict(plan), "summary": "No answer was produced this turn."}
             self.record(task, plan)
 
-    def plan(self, task: str, domain: Optional[str] = None) -> DomainPlan:
+    def plan(self, task: str, domain: Optional[str] = None) -> DomainPlanModel:
         """Run one routed turn and return the guarded plan (no token streaming)."""
-        plan: Optional[DomainPlan] = None
+        plan: Optional[DomainPlanModel] = None
         for event in self.stream(task, domain=domain):
             if event["type"] == "plan":
                 plan = event["plan"]
@@ -316,7 +316,7 @@ class GeneralManagerAgent(ConversationMemory):
     # -- act ----------------------------------------------------------------
     def act(
         self,
-        plan: DomainPlan,
+        plan: DomainPlanModel,
         *,
         dry_run: bool = True,
         confirm: bool = False,

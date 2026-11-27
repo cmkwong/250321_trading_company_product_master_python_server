@@ -20,14 +20,14 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from apps.core import config
 
-from .contracts import as_dict_list, as_sql_list, as_str_list
+from .contracts import as_dict_list, as_sql_list, as_str_list, plan_dict
 from .llm import build_llm
 from .store_shared_memory import SharedMemory
 
 if (
     TYPE_CHECKING
 ):  # type annotations only; avoids an engine <-> store_conversation cycle
-    from .engine import DomainPlan
+    from .engine import DomainPlanModel
 
 
 def _clip(text: Any, limit: int) -> str:
@@ -48,22 +48,25 @@ def _merged(*values: Any) -> List[str]:
     return out
 
 
-def render_turn(task: str, plan: "DomainPlan") -> str:
+def render_turn(task: str, plan: Any) -> str:
     """Render a finished turn as a readable block for the next turn's history.
 
     Concatenates the human request with the plan's ``answer``, ``summary``,
     ``plan`` steps, ``sql``, ``missing_data`` and ``risks``, plus the
-    ``agent_results`` (per sub-agent status / summary / error / tables / queries),
-    ``drafts`` and ``skipped_sql`` the top-level fields normally omit.  The
-    top-level value wins; when it is empty the successful sub-agents fill the gap
-    (the ``_parse_result`` fallback path leaves ``answer``/``summary``/``plan``/
-    ``sql`` empty even though a sub-agent fetched the rows).  Raw
-    ``queries[].rows`` payloads are deliberately excluded to keep history cheap,
-    and the whole block is capped at ``AI_TURN_RENDER_MAX_CHARS``.  The human
-    message and system prompt still instruct the model to answer with a single
-    JSON object, and :meth:`core.engine.DomainManagerAgent._parse_result` falls
-    back to the fetched rows if the model drifts into prose.
+    ``agent_results`` (per sub-agent status / summary / error / tables / queries)
+    and ``skipped_sql`` the top-level fields normally omit.  The top-level value
+    wins; when it is empty the successful sub-agents fill the gap (the
+    ``_parse_result`` fallback path leaves ``answer``/``summary``/``plan``/
+    ``sql`` empty even though a sub-agent fetched the rows).  Sub-agent ``sql``
+    is folded into the SQL block (de-duplicated by statement) so write proposals
+    stay visible.  Raw ``queries[].rows`` payloads are deliberately excluded to
+    keep history cheap, and the whole block is capped at
+    ``AI_TURN_RENDER_MAX_CHARS``.  The human message and system prompt still
+    instruct the model to answer with a single JSON object, and
+    :meth:`core.engine.DomainManagerAgent._parse_result` falls back to the
+    fetched rows if the model drifts into prose.
     """
+    plan = plan_dict(plan)
     # ``agent_results`` is current; ``worker_results`` is accepted for one release
     # so plans cached before the rename still render into history.
     workers = as_dict_list(
@@ -110,18 +113,21 @@ def render_turn(task: str, plan: "DomainPlan") -> str:
         lines.extend(f"  {i + 1}. {step}" for i, step in enumerate(steps))
 
     sql_steps = as_sql_list(plan.get("sql"))
-    if not sql_steps:
-        for w in ok_workers:
-            for step in as_sql_list(w.get("sql")):
-                if step.get("statement"):
-                    sql_steps.append(
-                        {
-                            "purpose": f"[{w.get('agent') or w.get('worker') or '?'}] "
-                            + step.get("purpose", ""),
-                            "statement": step.get("statement", ""),
-                            "verification": step.get("verification", ""),
-                        }
-                    )
+    seen = {step.get("statement", "") for step in sql_steps if step.get("statement")}
+    for w in ok_workers:
+        for step in as_sql_list(w.get("sql")):
+            statement = step.get("statement", "")
+            if not statement or statement in seen:
+                continue
+            seen.add(statement)
+            sql_steps.append(
+                {
+                    "purpose": f"[{w.get('agent') or w.get('worker') or '?'}] "
+                    + step.get("purpose", ""),
+                    "statement": statement,
+                    "verification": step.get("verification", ""),
+                }
+            )
     for step in sql_steps:
         statement = str(step.get("statement", "") or "").strip()
         if not statement:
@@ -132,20 +138,6 @@ def render_turn(task: str, plan: "DomainPlan") -> str:
         verification = str(step.get("verification", "") or "").strip()
         if verification:
             lines.append("  verify: " + _clip(verification, 300).replace("\n", "\n  "))
-    drafts = as_sql_list(plan.get("drafts"))
-    if drafts:
-        lines.append("Drafts (not executed):")
-        for step in drafts:
-            statement = str(step.get("statement", "") or "").strip()
-            if not statement:
-                continue
-            label = str(step.get("agent") or step.get("worker") or "").strip()
-            purpose = _clip(step.get("purpose", ""), 300)
-            if label:
-                lines.append(f"  - [{label}] {purpose}")
-            else:
-                lines.append(f"  - {purpose}")
-            lines.append("    " + _clip(statement, 600).replace("\n", "\n    "))
 
     if workers:
         lines.append("Sub-agents:")
@@ -246,7 +238,7 @@ class ConversationMemory:
         """Return a copy of the conversation to replay before the next turn."""
         return list(self.messages)
 
-    def record(self, task: str, plan: DomainPlan) -> None:
+    def record(self, task: str, plan: Any) -> None:
         """Append a finished turn to the history as ``(human, ai)`` pairs.
 
         The assistant turn is stored as the readable :func:`render_turn` block

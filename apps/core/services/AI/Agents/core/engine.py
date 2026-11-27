@@ -3,7 +3,7 @@
 This is the real home of the cross-domain turn engine that used to live inside
 ``manager_general``:
 
-- the plan schema (``SqlStep`` / ``DomainPlan``) and the ``/plan``-``/act`` SQL
+- the plan schema (``DomainPlanModel`` / ``SqlStep``) and the ``/plan``-``/act`` SQL
   guardrail wrappers (``assert_plan_sql`` / ``assert_plan_read_only``, which
   delegate to the single :mod:`core.guardrail` implementation);
 - the human-readable plan renderer (``format_plan``);
@@ -18,9 +18,9 @@ command parsing and the general supervisor live in :mod:`core.router`.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Literal, Optional, TypedDict
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import guardrail as _guardrail
 from .graph import build_tool_graph
@@ -36,66 +36,81 @@ from .streaming import HEARTBEAT_SECONDS, stream_agent
 from .plan_tools import ASK_USER_TOOL_NAME
 from .contracts import (
     AgentResult,
-    SqlDraft,
+    SqlStep,
     as_dict_list,
     as_sql_list,
     as_str_list,
     extract_json_block,
+    plan_dict,
 )
 
 
-class SqlStep(TypedDict, total=False):
-    purpose: str
-    statement: str
-    verification: str
-
-
-class DomainPlan(TypedDict, total=False):
-    answer: str
-    summary: str
-    plan: List[str]
-    sql: List[SqlStep]
-    missing_data: List[str]
-    risks: List[str]
-    intent: str
-    agent_results: List[Dict[str, Any]]
-    drafts: List[SqlStep]
-
-
 class DomainPlanModel(BaseModel):
-    """Structured output the manager graph forces via the ``format`` node.
+    """The single structured plan type the manager graph forces via ``format``.
 
-    Mirrors only the six model-authored fields of :class:`DomainPlan`.
-    ``agent_results`` and ``drafts`` are collected deterministically from the
-    tool messages in :meth:`DomainManagerAgent._parse_result`, never from the
-    model, so they are deliberately absent here (which also keeps the JSON
-    schema the local model must emit small).
+    Carries the seven model-authored fields (``answer``, ``summary``, ``plan``,
+    ``sql``, ``missing_data``, ``risks``, ``intent``) plus the engine-authored
+    ``agent_results`` / ``skipped_sql`` / ``plan_id`` / ``plan_hash`` that
+    :meth:`DomainManagerAgent._parse_result` fills deterministically from the
+    tool messages, never from the model.
+
+    ``sql`` steps are :class:`~core.contracts.SqlStep` (``extra="allow"``), so
+    the act-mode guardrail's ``max_rows`` (and a sub-agent ``agent``) survive
+    validation.  The read-only dict accessors (``__getitem__`` / ``get`` /
+    ``to_dict``) keep the many readers and tests that subscript the plan
+    (``plan["summary"]``) unchanged, while dicts remain the wire/mutation format.
     """
+
+    model_config = ConfigDict(extra="allow")
 
     answer: str = Field(
         default="",
         description="Direct reply for informational requests; empty string for pure change requests",
     )
-    summary: str = Field(default="", description="One short sentence describing the outcome")
+    summary: str = Field(
+        default="", description="One short sentence describing the outcome"
+    )
     plan: List[str] = Field(
         default_factory=list, description="Ordered steps performed or recommended"
     )
-    sql: List[SqlDraft] = Field(
-        default_factory=list, description="Draft write SQL awaiting /act review"
+    sql: List[SqlStep] = Field(
+        default_factory=list, description="SQL statements awaiting /act review"
     )
     missing_data: List[str] = Field(
         default_factory=list,
         description="Anything unresolved, failed or needing user confirmation",
     )
-    risks: List[str] = Field(default_factory=list, description="Warnings or assumptions")
+    risks: List[str] = Field(
+        default_factory=list, description="Warnings or assumptions"
+    )
     intent: Literal["answer", "question_for_user", "change_request"] = Field(
         default="answer",
         description="'question_for_user' when you must ask the user to choose or confirm before continuing",
     )
+    agent_results: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Per-sub-agent envelopes collected from tool messages",
+    )
+    skipped_sql: List[Dict[str, Any]] = Field(
+        default_factory=list, description="Statements dropped by the guardrail"
+    )
+    plan_id: Optional[str] = None
+    plan_hash: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return self.model_dump(exclude_none=True)
+
+    # Dict-style read access so existing callers and tests that subscript the
+    # plan keep working, while dicts remain the mutation / wire format.
+    def __getitem__(self, key: str) -> Any:
+        return self.to_dict()[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.to_dict().get(key, default)
 
 
-def _normalise_plan(plan: Any) -> DomainPlan:
-    """Coerce whatever the model returned into the DomainPlan shape."""
+def _normalise_plan(plan: Any) -> Dict[str, Any]:
+    """Coerce whatever the model returned into the plan's dict shape."""
     if not isinstance(plan, dict):
         plan = {}
     # ``agent_results`` is the current key; ``worker_results`` is accepted for one
@@ -114,7 +129,6 @@ def _normalise_plan(plan: Any) -> DomainPlan:
         "risks": as_str_list(plan.get("risks")),
         "intent": str(plan.get("intent") or "answer"),
         "agent_results": as_dict_list(agent_results),
-        "drafts": as_sql_list(plan.get("drafts")),
     }
 
 
@@ -146,7 +160,7 @@ def _rows_answer(row_count: int, rows: List[Dict[str, Any]]) -> str:
 
 
 def format_plan(
-    plan: DomainPlan,
+    plan: Any,
     executed: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Render a plan as human-readable text.
@@ -155,6 +169,7 @@ def format_plan(
     ``Execution:`` block is appended.  In plan mode (no ``executed``), a footer
     reminds the user that write statements are only run via ``/act``.
     """
+    plan = plan_dict(plan)
     lines = []
     if plan.get("answer"):
         lines.append(f"Answer: {plan['answer']}")
@@ -195,16 +210,6 @@ def format_plan(
             for step in wr.get("sql", []):
                 if step.get("statement"):
                     lines.append("  " + step["statement"].replace("\n", "\n  "))
-    if plan.get("drafts"):
-        lines.append("\nDrafts (not executed):")
-        for step in plan["drafts"]:
-            if step.get("agent"):
-                lines.append(f"  -- [{step['agent']}] {step.get('purpose', '')}")
-            if step.get("statement"):
-                lines.append("  " + step["statement"].replace("\n", "\n  "))
-            if step.get("verification"):
-                lines.append("  -- verify:")
-                lines.append("  " + step["verification"].replace("\n", "\n  "))
     if executed:
         lines.append("\nExecution:")
         for entry in executed:
@@ -472,9 +477,9 @@ class DomainManagerAgent(ConversationMemory):
                     rows = value
         return len(rows), rows
 
-    # Parse the agent result into a structured DomainPlan.
-    def _parse_result(self, result: Dict[str, Any]) -> DomainPlan:
-        """Normalise an agent result dict into a guarded DomainPlan."""
+    # Parse the agent result into a structured DomainPlanModel.
+    def _parse_result(self, result: Dict[str, Any]) -> DomainPlanModel:
+        """Normalise an agent result dict into a guarded DomainPlanModel."""
         structured = result.get("structured_response")
         if structured is not None and not isinstance(structured, dict):
             # The graph's ``format`` node returns a Pydantic model; normalise it
@@ -548,32 +553,35 @@ class DomainManagerAgent(ConversationMemory):
                 plan = _normalise_plan(structured)
                 if plan.get("intent") == "question_for_user":
                     plan["summary"] = (
-                        plan.get("summary") or "Waiting for user input before continuing."
+                        plan.get("summary")
+                        or "Waiting for user input before continuing."
                     )
                     if not plan["missing_data"]:
                         plan["missing_data"] = [
                             plan.get("answer") or "Waiting for user input."
                         ]
 
-        plan["agent_results"], plan["drafts"] = self._collect_agent_results(result)
+        plan["agent_results"] = self._collect_agent_results(result)
         for wr in plan["agent_results"]:
             if not wr.get("ok") and wr.get("error"):
                 plan["missing_data"].append(
                     f"[{wr.get('agent', '?')}] {wr.get('error')}"
                 )
-        return assert_plan_sql(plan, mode=self.mode)
+        # Validate AFTER the guardrail so the model holds the filtered,
+        # LIMIT-appended SQL steps (and their extra keys, e.g. ``max_rows``).
+        return DomainPlanModel.model_validate(assert_plan_sql(plan, mode=self.mode))
 
     @staticmethod
-    def _collect_agent_results(result: Dict[str, Any]):
+    def _collect_agent_results(result: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Aggregate sub-agent tool envelopes from the agent message history.
 
         Every tool message is parsed through the single ``AgentResult`` contract,
         so a sub-agent that fails (or returns a bare error envelope without an
         ``agent`` key) is never dropped silently: it lands in ``agent_results``
-        and, via ``_parse_result``, in ``missing_data``.
+        and, via ``_parse_result``, in ``missing_data``.  Sub-agent ``sql`` is
+        kept verbatim inside ``agent_results`` (and is never executed).
         """
         agent_results: List[Dict[str, Any]] = []
-        drafts: List[SqlStep] = []
         for message in result.get("messages", []):
             if getattr(message, "type", None) != "tool":
                 continue
@@ -600,18 +608,7 @@ class DomainManagerAgent(ConversationMemory):
             if envelope is None:
                 continue
             agent_results.append(envelope.to_dict())
-            for step in envelope.sql:
-                if _first_verb(getattr(step, "statement", "") or "") == "SELECT":
-                    continue
-                drafts.append(
-                    {
-                        "agent": envelope.agent,
-                        "purpose": getattr(step, "purpose", "") or "",
-                        "statement": getattr(step, "statement", "") or "",
-                        "verification": getattr(step, "verification", "") or "",
-                    }
-                )
-        return agent_results, drafts
+        return agent_results
 
     @staticmethod
     def _turn_messages(result: Dict[str, Any], start: int) -> Dict[str, Any]:
@@ -619,7 +616,7 @@ class DomainManagerAgent(ConversationMemory):
 
         The graph replays the whole conversation, so dropping the ``start``
         messages that were already there keeps ``_collect_agent_results`` from
-        re-collecting drafts produced by earlier turns.
+        re-collecting agent results produced by earlier turns.
         """
         turn = dict(result)
         turn["messages"] = list(result.get("messages", []) or [])[start:]
@@ -633,7 +630,7 @@ class DomainManagerAgent(ConversationMemory):
         images: Optional[List[str]] = None,
         context: Optional[Dict[str, Any]] = None,
         history: Optional[List[Any]] = None,
-    ) -> DomainPlan:
+    ) -> DomainPlanModel:
         """Run one agent turn and return a normalised, read-only-guarded plan.
 
         ``history`` (or, by default, the conversation kept in ``self.messages``)

@@ -142,6 +142,10 @@ def build_tool_graph(
                 return name
         return None
 
+    # Corrective nudge for announced but uncalled tools.
+    # This function generates a message prompting the model to call a tool it
+    # mentioned but did not actually invoke, ensuring that the model follows
+    # through on its announced intentions.
     def nudge(state: MessagesState):
         """Append a corrective message asking the model to make the announced call."""
         name = announced_tool(state["messages"][-1])
@@ -174,12 +178,16 @@ def build_tool_graph(
             if name in interrupt_names:
                 question = str((tc.get("args") or {}).get("question") or "").strip()
                 tool_messages.append(
-                    ToolMessage(content="awaiting user input", tool_call_id=call_id, name=name)
+                    ToolMessage(
+                        content="awaiting user input", tool_call_id=call_id, name=name
+                    )
                 )
             else:
                 tool_messages.append(
                     ToolMessage(
-                        content="skipped: awaiting user input", tool_call_id=call_id, name=name
+                        content="skipped: awaiting user input",
+                        tool_call_id=call_id,
+                        name=name,
                     )
                 )
         return {"messages": tool_messages, "clarification": question}

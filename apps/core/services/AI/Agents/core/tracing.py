@@ -222,10 +222,14 @@ def turn_span(
 
 def finish_turn(
     run: Any,
-    plan: Optional[Dict[str, Any]],
+    plan: Any,
     text: str,
 ) -> None:
     """Close a turn run with the structured plan and its rendered summary."""
     if run is None:
         return
+    # A Pydantic plan (DomainPlanModel) is not JSON-serialisable for LangSmith;
+    # dump it to a plain dict first.
+    if hasattr(plan, "model_dump"):
+        plan = plan.model_dump(exclude_none=True)
     run.end(outputs={"plan": plan or {}, "summary": text})

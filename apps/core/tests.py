@@ -685,10 +685,13 @@ class ManagerDelegationTests(TestCase):
                 )
             ]
         }
-        agent_results, drafts = m.ProductMasterAgent._collect_agent_results(result)
+        agent_results = m.ProductMasterAgent._collect_agent_results(result)
         self.assertEqual(len(agent_results), 1)
-        self.assertEqual(drafts[0]["agent"], "product_sql_builder")
-        self.assertIn("product_sale_prices_by_qty", drafts[0]["statement"])
+        # The sub-agent's non-SELECT SQL stays verbatim inside agent_results (it is
+        # never moved into the executable plan's ``sql``).
+        self.assertIn(
+            "product_sale_prices_by_qty", agent_results[0]["sql"][0]["statement"]
+        )
 
 
 class DomainManagerGraphTests(TestCase):
@@ -2058,13 +2061,6 @@ class ManagerGeneralTests(TestCase):
                     "verification": "expected 3",
                 }
             ],
-            "drafts": [
-                {
-                    "agent": "product_sql_builder",
-                    "purpose": "insert category",
-                    "statement": "INSERT INTO master_categories (name) VALUES ('x')",
-                }
-            ],
             "missing_data": ["category id missing"],
             "risks": ["assumes parent_id"],
         }
@@ -2077,13 +2073,37 @@ class ManagerGeneralTests(TestCase):
         self.assertIn("SQL (count):", text)
         self.assertIn("SELECT COUNT(*)", text)
         self.assertIn("verify: expected 3", text)
-        self.assertIn("Drafts (not executed):", text)
-        self.assertIn("insert category", text)
-        self.assertIn("INSERT INTO master_categories", text)
+        self.assertNotIn("Drafts (not executed):", text)
         self.assertIn("Missing data:", text)
         self.assertIn("- category id missing", text)
         self.assertIn("Risks:", text)
         self.assertIn("- assumes parent_id", text)
+
+    def test_render_turn_folds_sub_agent_sql_without_drafts(self):
+        from apps.core.services.AI.Agents.core.store_conversation import render_turn
+
+        plan = {
+            "summary": "drafted",
+            "sql": [],
+            "agent_results": [
+                {
+                    "agent": "product_sql_builder",
+                    "ok": True,
+                    "summary": "wrote",
+                    "sql": [
+                        {
+                            "purpose": "insert category",
+                            "statement": "INSERT INTO master_categories (name) VALUES ('x')",
+                        }
+                    ],
+                }
+            ],
+        }
+        text = render_turn("add a category", plan)
+        self.assertIn("SQL ([product_sql_builder] insert category):", text)
+        self.assertIn("INSERT INTO master_categories", text)
+        self.assertNotIn("Drafts (not executed):", text)
+
 
     def test_record_replays_previous_human_input_and_plan(self):
         from apps.core.services.AI.Agents.core.store_conversation import ConversationMemory
@@ -2327,7 +2347,6 @@ class GuardrailTests(TestCase):
 
         plan = {
             "sql": [{"statement": "SELECT 1; DELETE FROM master_categories;"}],
-            "drafts": [],
             "risks": [],
         }
         cleaned = guardrail.assert_plan_sql(plan, mode="plan")
@@ -2338,7 +2357,7 @@ class GuardrailTests(TestCase):
         from apps.core.services.AI.Agents.core import guardrail
 
         statement = "WITH x AS (SELECT id FROM master_categories) DELETE FROM x;"
-        plan = {"sql": [{"statement": statement}], "drafts": [], "risks": []}
+        plan = {"sql": [{"statement": statement}], "risks": []}
         cleaned = guardrail.assert_plan_sql(plan, mode="plan")
         self.assertEqual(cleaned["sql"], [])
         self.assertTrue(any("DELETE" in r for r in cleaned["risks"]))
@@ -2348,7 +2367,6 @@ class GuardrailTests(TestCase):
 
         plan = {
             "sql": [{"statement": "DELETE FROM master_categories;"}],
-            "drafts": [],
             "risks": [],
         }
         cleaned = guardrail.assert_plan_sql(plan, mode="act")
@@ -2362,24 +2380,10 @@ class GuardrailTests(TestCase):
             "sql": [
                 {"statement": "UPDATE master_categories SET name='y' WHERE id='c1';"}
             ],
-            "drafts": [],
             "risks": [],
         }
         cleaned = guardrail.assert_plan_sql(plan, mode="act")
         self.assertIn("LIMIT", cleaned["sql"][0]["statement"])
-
-    def test_drafts_filtered_independently(self):
-        from apps.core.services.AI.Agents.core import guardrail
-
-        plan = {
-            "sql": [{"statement": "SELECT 1;"}],
-            "drafts": [{"statement": "DROP TABLE master_categories;"}],
-            "risks": [],
-        }
-        cleaned = guardrail.assert_plan_sql(plan, mode="plan")
-        self.assertEqual(len(cleaned["sql"]), 1)
-        self.assertEqual(cleaned["drafts"], [])
-        self.assertTrue(any("DROP" in r for r in cleaned["risks"]))
 
     def test_comments_rejected(self):
         from apps.core.services.AI.Agents.core import guardrail
@@ -2420,7 +2424,7 @@ class AgentResultContractTests(TestCase):
             type = "tool"
             content = json.dumps({"ok": False, "error": "boom"})
 
-        agent_results, _ = DomainManagerAgent._collect_agent_results(
+        agent_results = DomainManagerAgent._collect_agent_results(
             {"messages": [_Msg()]}
         )
         self.assertEqual(len(agent_results), 1)
@@ -2428,11 +2432,85 @@ class AgentResultContractTests(TestCase):
         self.assertEqual(agent_results[0]["agent"], "unknown")
 
 
+class DomainPlanModelTests(TestCase):
+    """The single DomainPlanModel plan type and the plan_dict helper."""
+
+    def test_parse_result_returns_model(self):
+        from apps.core.services.AI.Agents.core.engine import DomainPlanModel
+        from apps.core.services.AI.Agents.domains.product import manager as m
+
+        agent = m.ProductMasterAgent()
+        model = DomainPlanModel(answer="3 rows", summary="found", risks=[])
+        plan = agent._parse_result({"structured_response": model, "messages": []})
+        self.assertIsInstance(plan, DomainPlanModel)
+        self.assertEqual(plan["answer"], "3 rows")
+        self.assertEqual(plan["summary"], "found")
+
+    def test_sql_step_extra_keys_survive_validation(self):
+        from apps.core.services.AI.Agents.core.engine import DomainPlanModel
+
+        model = DomainPlanModel.model_validate(
+            {
+                "sql": [{"statement": "SELECT 1;", "max_rows": 50, "agent": "x"}],
+                "agent_results": [{"agent": "a", "ok": True}],
+                "skipped_sql": [{"verb": "DROP", "statement": "DROP x;"}],
+            }
+        )
+        self.assertEqual(model.sql[0].statement, "SELECT 1;")
+        self.assertEqual(model.sql[0].max_rows, 50)
+        self.assertEqual(model.sql[0].agent, "x")
+        self.assertEqual(model["agent_results"][0]["agent"], "a")
+        self.assertEqual(model["skipped_sql"][0]["verb"], "DROP")
+
+    def test_plan_dict_handles_model_and_dict(self):
+        from apps.core.services.AI.Agents.core.contracts import plan_dict
+        from apps.core.services.AI.Agents.core.engine import DomainPlanModel
+
+        model = DomainPlanModel(summary="s")
+        dumped = plan_dict(model)
+        self.assertIsInstance(dumped, dict)
+        self.assertEqual(dumped["summary"], "s")
+
+        raw = {"summary": "s"}
+        self.assertIs(plan_dict(raw), raw)
+        self.assertEqual(plan_dict(None), {})
+
+    def test_assert_plan_sql_accepts_model(self):
+        from apps.core.services.AI.Agents.core.engine import DomainPlanModel, assert_plan_sql
+
+        model = DomainPlanModel(sql=[{"statement": "SELECT 1;"}])
+        cleaned = assert_plan_sql(model, mode="plan")
+        self.assertIsInstance(cleaned, dict)
+        self.assertEqual(len(cleaned["sql"]), 1)
+        self.assertEqual(cleaned["skipped_sql"], [])
+
+    def test_sub_agent_write_sql_is_never_planned(self):
+        from apps.core.services.AI.Agents.domains.product import manager as m
+
+        class _Tool:
+            type = "tool"
+            content = json.dumps(
+                {
+                    "agent": "product_sql_builder",
+                    "ok": True,
+                    "summary": "drafted",
+                    "sql": [{"statement": "INSERT INTO product_sale_prices_by_qty ...;"}],
+                }
+            )
+
+        agent = m.ProductMasterAgent()
+        plan = agent._parse_result(
+            {"structured_response": {"summary": "s", "sql": []}, "messages": [_Tool()]}
+        )
+        self.assertEqual(plan["sql"], [])
+        self.assertEqual(plan["agent_results"][0]["sql"][0]["statement"].split()[0], "INSERT")
+
+
 class PlanStoreTests(TestCase):
     def test_put_get_and_hash_mismatch(self):
         from apps.core.services.AI.Agents.core import plan_store
 
-        plan = {"summary": "s", "sql": [{"statement": "SELECT 1;"}], "drafts": []}
+        plan = {"summary": "s", "sql": [{"statement": "SELECT 1;"}]}
         plan_id, plan_hash = plan_store.put(plan, domain="product")
         envelope = plan_store.get(plan_id, plan_hash=plan_hash)
         self.assertEqual(envelope["plan"], plan)

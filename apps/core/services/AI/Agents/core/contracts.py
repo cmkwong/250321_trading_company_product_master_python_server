@@ -108,29 +108,6 @@ class AgentResult(BaseModel):
             return None
 
 
-class Plan(BaseModel):
-    """The structured plan produced by ``/plan`` and executed by ``/act``."""
-
-    model_config = ConfigDict(extra="allow")
-
-    plan_id: Optional[str] = None
-    plan_hash: Optional[str] = None
-    mode: str = "plan"
-    domain: Optional[str] = None
-    answer: str = ""
-    summary: str = ""
-    plan: List[str] = Field(default_factory=list)
-    sql: List[SqlStep] = Field(default_factory=list)
-    drafts: List[SqlStep] = Field(default_factory=list)
-    missing_data: List[str] = Field(default_factory=list)
-    risks: List[str] = Field(default_factory=list)
-    agent_results: List[Dict[str, Any]] = Field(default_factory=list)
-    skipped_sql: List[Dict[str, Any]] = Field(default_factory=list)
-
-    def to_dict(self) -> Dict[str, Any]:
-        return self.model_dump(exclude_none=True)
-
-
 # JSON extraction utility for free-form model text.
 def _extract_json_block(text: str) -> Optional[Dict[str, Any]]:
     """Pull the first ``{...}`` JSON object out of free-form model text."""
@@ -204,27 +181,35 @@ def dump_agent_result(payload: Any) -> str:
     return AgentResult.model_validate(payload).to_json()
 
 
+# Return a plain dict for a plan, however it is represented.
+def plan_dict(plan: Any) -> Dict[str, Any]:
+    """Coerce a plan into its dict (wire/mutation) form.
+
+    ``BaseModel`` -> ``model_dump(exclude_none=True)``; ``dict`` -> unchanged
+    (the same object, so in-place mutations keep working); anything else ->
+    ``{}``.  :class:`~core.engine.DomainPlanModel` carries the typed fields,
+    while dicts remain the format every reader, the plan store and the guardrail
+    mutate.
+    """
+    if isinstance(plan, BaseModel):
+        return plan.model_dump(exclude_none=True)
+    if isinstance(plan, dict):
+        return plan
+    return {}
+
+
 # Compute a canonical digest for a plan, ignoring cosmetic changes.
 def canonical_digest(plan: Any, *, mode: Optional[str] = None) -> str:
     """Content hash over the executable part of a plan.
 
-    Only ``sql`` and ``drafts`` are hashed (in a stable key order), so cosmetic
-    edits to ``answer``/``summary``/``risks`` do not invalidate a review but any
-    change to the statements does.  The execution ``mode`` is intentionally NOT
-    hashed: the hash is computed on the reviewed (plan-mode) statements and must
-    stay identical when ``/act`` re-checks the plan.
+    Only ``sql`` is hashed (in a stable key order), so cosmetic edits to
+    ``answer``/``summary``/``risks`` do not invalidate a review but any change
+    to the statements does.  The execution ``mode`` is intentionally NOT hashed:
+    the hash is computed on the reviewed (plan-mode) statements and must stay
+    identical when ``/act`` re-checks the plan.
     """
-    if isinstance(plan, BaseModel):
-        payload = plan.model_dump(exclude_none=True)
-    elif isinstance(plan, dict):
-        payload = plan
-    else:
-        payload = {}
-
-    canonical = {
-        "sql": as_sql_list(payload.get("sql")),
-        "drafts": as_sql_list(payload.get("drafts")),
-    }
+    payload = plan_dict(plan)
+    canonical = {"sql": as_sql_list(payload.get("sql"))}
     encoded = json.dumps(
         canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
