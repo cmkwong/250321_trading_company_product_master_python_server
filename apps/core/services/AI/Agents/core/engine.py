@@ -18,7 +18,7 @@ command parsing and the general supervisor live in :mod:`core.router`.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -366,6 +366,36 @@ class DomainManagerAgent(ConversationMemory):
         self.shared.ingest_plan(plan)
         return {"plan": plan, "text": format_plan(plan)}
 
+    def _prepare_turn(
+        self,
+        task: str,
+        links: Optional[List[str]] = None,
+        images: Optional[List[str]] = None,
+        context: Optional[Dict[str, Any]] = None,
+        history: Optional[List[Any]] = None,
+        *,
+        action: str,
+    ) -> Tuple[Any, List[Any], Dict[str, Any], Dict[str, Any]]:
+        """Build the shared execution context for one turn.
+
+        Used by both ``plan`` and ``stream`` so they stay aligned on message
+        replay, shared-memory binding, and trace metadata.
+        """
+        agent = self._get_agent()
+
+        # Bind the shared memory for this turn so it can be accessed by the agent.
+        bind_memory(self.shared)
+
+        prior = list(self.messages if history is None else history)
+        inp = {
+            "messages": [
+                *prior,
+                ("human", self._build_human_message(task, links, images, context)),
+            ]
+        }
+        ident = self._run_identity(action)
+        return agent, prior, inp, ident
+
     def _build_human_message(
         self,
         task: str,
@@ -498,57 +528,71 @@ class DomainManagerAgent(ConversationMemory):
             plan["missing_data"] = [clarification]
         else:
             if structured is None:
-                # Fallback: parse the last AI message as JSON.
-                messages = result.get("messages", [])
-                text = ""
-                for message in reversed(messages):
-                    if getattr(message, "type", None) == "ai":
-                        content = getattr(message, "content", "") or ""
-                        if isinstance(content, list):
-                            content = "".join(
-                                (
-                                    str(part)
-                                    if isinstance(part, str)
-                                    else str(part.get("text", ""))
-                                )
-                                for part in content
-                            )
-                        text = str(content)
-                        if text.strip():
-                            break
-                structured = extract_json_block(text)
-
-            if structured is None:
-                # The model ended its turn without a JSON reply (a known qwen failure
-                # mode right after tool calls). Rebuild the answer from any rows it
-                # actually fetched instead of silently returning a blank plan.
                 row_count, rows = self._last_select_rows(result)
-                plan = _normalise_plan(None)
                 if rows:
+                    # Prefer factual SELECT rows over the final free-text AI message
+                    # when ``structured_response`` is missing.
+                    plan = _normalise_plan(None)
                     plan["answer"] = _rows_answer(row_count, rows)
                     plan["summary"] = (
                         f"{row_count} row(s) returned by execute_select_query."
                     )
                     plan["risks"] = [
                         "The model produced no structured reply; the answer was rebuilt "
-                        "from the rows of the executed SELECT."
+                        "from the rows of the executed SELECT (preferred over the final "
+                        "AI text)."
                     ]
                 else:
-                    recalled_count, recalled_rows = self._last_recalled_rows(result)
-                    if recalled_rows:
-                        plan["answer"] = _rows_answer(recalled_count, recalled_rows)
-                        plan["summary"] = (
-                            f"{recalled_count} row(s) read from shared memory."
-                        )
-                        plan["risks"] = [
-                            "The model produced no structured reply; the answer was "
-                            "rebuilt from the rows it recalled from shared memory."
-                        ]
+                    # Fallback: parse the last AI message as JSON.
+                    messages = result.get("messages", [])
+                    text = ""
+                    for message in reversed(messages):
+                        if getattr(message, "type", None) == "ai":
+                            content = getattr(message, "content", "") or ""
+                            if isinstance(content, list):
+                                content = "".join(
+                                    (
+                                        str(part)
+                                        if isinstance(part, str)
+                                        else str(part.get("text", ""))
+                                    )
+                                    for part in content
+                                )
+                            text = str(content)
+                            if text.strip():
+                                break
+                    structured = extract_json_block(text)
+
+                    if structured is None:
+                        # The model ended its turn without a JSON reply (a known qwen failure
+                        # mode right after tool calls). Rebuild from recalled memory rows.
+                        plan = _normalise_plan(None)
+                        recalled_count, recalled_rows = self._last_recalled_rows(result)
+                        if recalled_rows:
+                            plan["answer"] = _rows_answer(recalled_count, recalled_rows)
+                            plan["summary"] = (
+                                f"{recalled_count} row(s) read from shared memory."
+                            )
+                            plan["risks"] = [
+                                "The model produced no structured reply; the answer was "
+                                "rebuilt from the rows it recalled from shared memory."
+                            ]
+                        else:
+                            plan["risks"] = [
+                                "The model produced no structured reply and no executed SELECT "
+                                "rows were available."
+                            ]
                     else:
-                        plan["risks"] = [
-                            "The model produced no structured reply and no executed SELECT "
-                            "rows were available."
-                        ]
+                        plan = _normalise_plan(structured)
+                        if plan.get("intent") == "question_for_user":
+                            plan["summary"] = (
+                                plan.get("summary")
+                                or "Waiting for user input before continuing."
+                            )
+                            if not plan["missing_data"]:
+                                plan["missing_data"] = [
+                                    plan.get("answer") or "Waiting for user input."
+                                ]
             else:
                 plan = _normalise_plan(structured)
                 if plan.get("intent") == "question_for_user":
@@ -637,13 +681,14 @@ class DomainManagerAgent(ConversationMemory):
         is replayed before the new human message so follow-up requests keep their
         context.  The plan is built from this turn's messages only.
         """
-        agent = self._get_agent()
-
-        # Bind the shared memory for this turn so it can be accessed by the agent.
-        bind_memory(self.shared)
-
-        prior = list(self.messages if history is None else history)
-        ident = self._run_identity("plan")
+        agent, prior, inp, ident = self._prepare_turn(
+            task,
+            links=links,
+            images=images,
+            context=context,
+            history=history,
+            action="plan",
+        )
         with tracing.turn_span(
             ident["run_name"],
             inputs={
@@ -654,18 +699,7 @@ class DomainManagerAgent(ConversationMemory):
             tags=ident["tags"],
             metadata=ident["metadata"],
         ) as run:
-            result = agent.invoke(
-                {
-                    "messages": [
-                        *prior,
-                        (
-                            "human",
-                            self._build_human_message(task, links, images, context),
-                        ),
-                    ]
-                },
-                config=self._turn_config(),
-            )
+            result = agent.invoke(inp, config=self._turn_config())
             self.messages = list(result.get("messages", []) or [])
             finalized = self._finalize_turn(result, len(prior))
             tracing.finish_turn(run, finalized["plan"], finalized["text"])
@@ -693,19 +727,14 @@ class DomainManagerAgent(ConversationMemory):
         ``status`` heartbeat while the model is prefilling or a tool is executing
         (both otherwise produce no events and read as a hang).
         """
-        agent = self._get_agent()
-
-        # Bind the shared memory for this turn so it can be accessed by the agent.
-        bind_memory(self.shared)
-
-        prior = list(self.messages if history is None else history)
-        inp = {
-            "messages": [
-                *prior,
-                ("human", self._build_human_message(task, links, images, context)),
-            ]
-        }
-        ident = self._run_identity("stream")
+        agent, prior, inp, ident = self._prepare_turn(
+            task,
+            links=links,
+            images=images,
+            context=context,
+            history=history,
+            action="stream",
+        )
         last_state: Dict[str, Any] = {}
         finalized: Dict[str, Any] = {}
         for event in stream_agent(

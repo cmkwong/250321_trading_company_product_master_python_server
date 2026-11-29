@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -110,20 +111,39 @@ class AgentResult(BaseModel):
 
 # JSON extraction utility for free-form model text.
 def _extract_json_block(text: str) -> Optional[Dict[str, Any]]:
-    """Pull the first ``{...}`` JSON object out of free-form model text."""
+    """Pull the last valid ``{...}`` JSON object out of free-form model text.
+
+    The model can emit a malformed first attempt followed by a corrected JSON
+    block (sometimes wrapped in markdown fences). This parser is intentionally
+    tolerant: it strips fences and scans every ``{`` position, returning the
+    last dict that can be decoded.
+    """
     if not text:
         return None
-    start = text.find("{")
-    if start == -1:
-        return None
+
+    cleaned = re.sub(r"```(?:json)?", "", str(text), flags=re.IGNORECASE).replace(
+        "```", ""
+    )
     decoder = json.JSONDecoder()
-    try:
-        obj, _ = decoder.raw_decode(text[start:])
-        if isinstance(obj, dict):
-            return obj
-    except json.JSONDecodeError:
-        return None
-    return None
+    candidate: Optional[Dict[str, Any]] = None
+    best_end = -1
+    start = cleaned.find("{")
+    while start != -1:
+        try:
+            obj, offset = decoder.raw_decode(cleaned[start:])
+            if isinstance(obj, dict):
+                end = start + offset
+                # Prefer the most complete envelope (outer/top-level object).
+                # This avoids picking a nested row dict from inside a larger
+                # tool payload, while still allowing a later corrected JSON
+                # object to win over an earlier malformed attempt.
+                if end >= best_end:
+                    candidate = obj
+                    best_end = end
+        except json.JSONDecodeError:
+            pass
+        start = cleaned.find("{", start + 1)
+    return candidate
 
 
 # ``extract_json_block`` is the public name; ``_extract_json_block`` is kept as

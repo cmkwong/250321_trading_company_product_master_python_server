@@ -854,6 +854,45 @@ class DomainManagerGraphTests(TestCase):
             ],
         )
 
+    def test_repeated_identical_tool_calls_stop_before_recursion_limit(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        from langchain_core.tools import tool
+
+        from apps.core.services.AI.Agents.core.graph import build_tool_graph
+
+        calls = []
+
+        @tool
+        def create_thing(name: str) -> str:
+            """Create a thing by name."""
+            calls.append(name)
+            return f"created {name}"
+
+        class _Bound:
+            def invoke(self, messages):
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "create_thing",
+                            "args": {"name": "attr"},
+                            "id": "1",
+                        }
+                    ],
+                )
+
+        class _FakeLLM:
+            def bind_tools(self, tools):
+                return _Bound()
+
+        graph = build_tool_graph(_FakeLLM(), [create_thing])
+        state = graph.invoke({"messages": [HumanMessage(content="hi")]})
+
+        # The graph should stop itself before the outer recursion limit trips.
+        self.assertTrue(calls)
+        self.assertLessEqual(len(calls), 3)
+        self.assertEqual(type(state["messages"][-1]).__name__, "AIMessage")
+
     def test_parse_result_accepts_structured_model(self):
         from apps.core.services.AI.Agents.core.engine import DomainPlanModel
         from apps.core.services.AI.Agents.domains.product import manager as m
@@ -901,6 +940,26 @@ class DomainManagerGraphTests(TestCase):
         self.assertIn("2 row(s)", plan["answer"])
         self.assertIn("Oven Mitts", plan["answer"])
         self.assertIn("read from shared memory", plan["summary"])
+
+    def test_parse_result_prefers_select_rows_over_broken_last_ai_text(self):
+        from langchain_core.messages import AIMessage, ToolMessage
+
+        from apps.core.services.AI.Agents.domains.product import manager as m
+
+        agent = m.ProductMasterAgent()
+        messages = [
+            ToolMessage(
+                content='{"ok": true, "query": "SELECT ...", "rowCount": 2, "rows": [{"name": "Oven Mitts"}, {"name": "Mug"}]}',
+                name="execute_select_query",
+                tool_call_id="1",
+            ),
+            AIMessage(content='{"intent": "answer", "answer**: ":", "\\n\\t\\t}"'),
+        ]
+
+        plan = agent._parse_result({"messages": messages})
+        self.assertIn("2 row(s)", plan["answer"])
+        self.assertIn("Oven Mitts", plan["answer"])
+        self.assertIn("execute_select_query", plan["summary"])
 
     def test_ask_user_tool_is_plan_tool(self):
         from apps.core.services.AI.Agents.core.plan_tools import ASK_USER_TOOL_NAME
@@ -2445,6 +2504,29 @@ class AgentResultContractTests(TestCase):
         self.assertEqual(len(agent_results), 1)
         self.assertFalse(agent_results[0]["ok"])
         self.assertEqual(agent_results[0]["agent"], "unknown")
+
+    def test_extract_json_block_skips_malformed_prefix_and_uses_later_valid_json(self):
+        from apps.core.services.AI.Agents.core.contracts import extract_json_block
+
+        text = (
+            '{"answer: "broken"}\n'
+            "Note: The above JSON object is malformed. Let me fix it.\n"
+            '{"intent": "change_request", "summary": "ok", "sql": []}'
+        )
+
+        data = extract_json_block(text)
+        self.assertIsNotNone(data)
+        self.assertEqual(data.get("intent"), "change_request")
+        self.assertEqual(data.get("summary"), "ok")
+
+    def test_extract_json_block_handles_markdown_json_fence(self):
+        from apps.core.services.AI.Agents.core.contracts import extract_json_block
+
+        text = '```json\n{"agent":"x","ok":true}\n```'
+        data = extract_json_block(text)
+        self.assertIsNotNone(data)
+        self.assertEqual(data.get("agent"), "x")
+        self.assertTrue(data.get("ok"))
 
 
 class DomainPlanModelTests(TestCase):

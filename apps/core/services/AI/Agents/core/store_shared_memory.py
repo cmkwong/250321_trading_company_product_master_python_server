@@ -118,6 +118,11 @@ def bind_memory(mem: SharedMemory) -> None:
 
 
 def current_memory() -> SharedMemory:
+    """
+    Return the currently active shared memory instance.
+    If no memory is bound to the current context, fall back to the module-level memory.
+    If neither is available, create a new SharedMemory instance.
+    """
     return _current.get() or _fallback or SharedMemory()
 
 
