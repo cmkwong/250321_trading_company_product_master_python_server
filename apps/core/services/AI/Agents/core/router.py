@@ -55,7 +55,7 @@ def parse_mode(text: Any, default: str = "plan") -> tuple:
 class SlashCommand:
     """A parsed interactive command line (see :func:`parse_command`)."""
 
-    name: str = "empty"  # empty|quit|reset|compact|help|dry|live|message
+    name: str = "empty"  # empty|quit|reset|compact|help|dry|live|memory_check|message
     mode: str = "plan"  # plan|act
     domain: Optional[str] = None  # product|sales override, or None to route
     text: str = ""  # the request text (mode/domain tokens stripped)
@@ -65,6 +65,7 @@ _QUIT_TOKENS = {"/q", "q", "/quit", "quit", "/exit", "exit"}
 _RESET_TOKENS = {"/new", "/reset", "/clear"}
 _DRY_TOKENS = {"/dry", "/dryrun", "/dry-run"}
 _HELP_TOKENS = {"/help", "?"}
+_MEMORY_CHECK_TOKENS = {"/memory_check"}
 # Leading domain override: /product, /sales, @product, @sales.
 _DOMAIN_RE = re.compile(
     r"^\s*(?:/(product|sales)|@(product|sales))\b[\s:,\-]*", re.IGNORECASE
@@ -75,6 +76,7 @@ def parse_command(raw: str) -> SlashCommand:
     """Parse an interactive REPL line into a :class:`SlashCommand`.
 
     Handles ``/q``, ``/new``, ``/compact``, ``/dry``, ``/live``, ``/help``,
+    ``/memory_check``,
     a leading ``/plan`` or ``/act`` mode, and a ``/product`` | ``/sales`` |
     ``@product`` | ``@sales`` domain override.  Anything else is a plain message
     (plan mode by default).
@@ -95,6 +97,8 @@ def parse_command(raw: str) -> SlashCommand:
         return SlashCommand(name="compact")
     if low in _HELP_TOKENS:
         return SlashCommand(name="help")
+    if low in _MEMORY_CHECK_TOKENS:
+        return SlashCommand(name="memory_check")
 
     domain: Optional[str] = None
     domain_match = _DOMAIN_RE.match(text)

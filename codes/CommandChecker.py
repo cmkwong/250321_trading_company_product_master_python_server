@@ -24,6 +24,27 @@ def _format_token_count(value):
     return str(count)
 
 
+def _resolve_shared_memory_for_dump(agent):
+    """Pick the most relevant shared memory store for /memory_check dumps.
+
+    GeneralManagerAgent keeps one top-level memory (usually empty) and one memory
+    per routed domain manager under ``_managers``. Prefer the active domain's
+    memory, then any non-empty domain memory, then fall back to top-level memory.
+    """
+    managers = getattr(agent, "_managers", None)
+    if isinstance(managers, dict) and managers:
+        active_domain = getattr(agent, "last_domain", None)
+        if active_domain in managers:
+            active_mem = getattr(managers[active_domain], "shared", None)
+            if active_mem is not None:
+                return active_mem, active_domain
+        for domain, manager in managers.items():
+            mem = getattr(manager, "shared", None)
+            if mem is not None and (getattr(mem, "turn", 0) > 0 or mem.facts):
+                return mem, domain
+    return getattr(agent, "shared", None), "manager"
+
+
 def _stream_turn(agent, task, domain=None):
     """Stream one turn and print model output plus context-window usage."""
     plan = None
@@ -69,6 +90,9 @@ def _interactive_repl(checker, agent, prompt, title):
         format_plan,
     )
     from apps.core.services.AI.Agents.core.router import parse_command
+    from apps.core.services.AI.Agents.core.store_shared_memory import (
+        write_shared_memory_json,
+    )
     from apps.core import config
 
     # command_check leaves COMMAND_HIT set and only params_check clears it; this
@@ -92,7 +116,7 @@ def _interactive_repl(checker, agent, prompt, title):
         "/q quit  |  /new reset context  |  /compact summarise  |  /dry on  |  /live off"
     )
     print(
-        "Prefix /plan (default) or /act to execute this turn; /product or /sales to force a domain.\n"
+        "Prefix /plan (default) or /act to execute this turn; /product or /sales to force a domain; /memory_check to dump shared memory JSON.\n"
     )
 
     while True:
@@ -136,6 +160,16 @@ def _interactive_repl(checker, agent, prompt, title):
                 )
             else:
                 print("[compact] nothing to compact (already minimal)")
+            continue
+        if cmd.name == "memory_check":
+            try:
+                memory, label = _resolve_shared_memory_for_dump(agent)
+                path = write_shared_memory_json(mem=memory)
+                print(f"[memory_check] wrote shared memory JSON ({label}): {path}")
+            except (
+                Exception
+            ) as exc:  # noqa: BLE001 - keep REPL alive on debug dump errors
+                print(f"[memory_check] failed: {exc}")
             continue
 
         # ---- message / act turn ----

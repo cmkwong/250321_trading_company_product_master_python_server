@@ -14,6 +14,8 @@ import json
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from langchain_core.tools import tool
@@ -22,10 +24,26 @@ from langchain_core.tools import tool
 @dataclass
 class Fact:
     key: str
-    summary: str  # one line, shown in the digest
+    summary: List[str]  # short notes, shown in the digest
     value: Any  # full data, returned by recall
     source: str = ""  # which agent produced it
     created_at: float = field(default_factory=lambda: time.time())
+
+
+def _summary_list(summary: Any) -> List[str]:
+    """Normalize legacy/new summary payloads into a clean list of strings."""
+    if summary is None:
+        return []
+    if isinstance(summary, (list, tuple)):
+        out = [str(item).strip() for item in summary if str(item).strip()]
+        return out
+    text = str(summary).strip()
+    return [text] if text else []
+
+
+def _summary_text(summary: List[str]) -> str:
+    """Render summary list as one readable line for search/digest."""
+    return "; ".join(item for item in summary if str(item).strip())
 
 
 @dataclass
@@ -34,8 +52,8 @@ class SharedMemory:
     turn: int = 0
 
     # ---- basic operations ----
-    def put(self, key: str, summary: str, value: Any, source: str = "") -> None:
-        self.facts[key] = Fact(key, summary, value, source)
+    def put(self, key: str, summary: Any, value: Any, source: str = "") -> None:
+        self.facts[key] = Fact(key, _summary_list(summary), value, source)
 
     def clear(self) -> None:
         self.facts.clear()
@@ -53,7 +71,7 @@ class SharedMemory:
         return [
             f
             for f in self.facts.values()
-            if all(w in f"{f.key} {f.summary}".lower() for w in words)
+            if all(w in f"{f.key} {_summary_text(f.summary)}".lower() for w in words)
         ]
 
     # ---- what the agents see ----
@@ -62,7 +80,7 @@ class SharedMemory:
         if not self.facts:
             return ""
         lines = [
-            f"- {f.key} [{f.source}]: {f.summary}"
+            f"- {f.key} [{f.source}]: {_summary_text(f.summary)}"
             for f in list(self.facts.values())[-max_items:]
         ]
         return (
@@ -83,19 +101,25 @@ class SharedMemory:
                 rows = q.get("rows") or []
                 if not rows:
                     continue
-                query_text = " ".join(str(q.get("query", "")).split())[:120]
+                query_text = " ".join(str(q.get("query", "")).split())
                 self.put(
                     f"rows_t{t}_{agent}_{i}",
-                    f"{len(rows)} rows, columns {','.join(rows[0])}; "
-                    f"tables {tables}; query: {query_text}",
+                    [
+                        f"{len(rows)} rows",
+                        f"columns: {','.join(rows[0])}",
+                        f"tables: {tables}",
+                        f"query: {query_text}",
+                    ],
                     rows,
                     agent,
                 )
             if wr.get("sql") or wr.get("plan"):
                 self.put(
                     f"plan_t{t}_{agent}",
-                    f"{str(wr.get('summary', ''))[:200]} "
-                    f"({len(wr.get('sql') or [])} sql statements)",
+                    [
+                        str(wr.get("summary", ""))[:200],
+                        f"{len(wr.get('sql') or [])} sql statements",
+                    ],
                     {"plan": wr.get("plan"), "sql": wr.get("sql")},
                     agent,
                 )
@@ -130,6 +154,54 @@ def with_memory(task: str) -> str:
     """Put the digest above a task. Use it in every sub-agent's human message."""
     digest = current_memory().digest()
     return f"{digest}\n\n{task}" if digest else task
+
+
+def _project_root() -> Path:
+    """Return the Python server root from this module's location."""
+    return Path(__file__).resolve().parents[6]
+
+
+def _default_memory_debug_dir() -> Path:
+    return _project_root() / "docs" / "AI_Ollama_debugs" / "memories"
+
+
+def shared_memory_payload(mem: Optional[SharedMemory] = None) -> Dict[str, Any]:
+    """Build a JSON-serializable snapshot of current shared memory facts."""
+    store = mem or current_memory()
+    facts = [
+        {
+            "key": fact.key,
+            "summary": fact.summary,
+            "source": fact.source,
+            "created_at": fact.created_at,
+            "value": fact.value,
+        }
+        for fact in store.facts.values()
+    ]
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "turn": store.turn,
+        "fact_count": len(facts),
+        "facts": facts,
+    }
+
+
+def write_shared_memory_json(
+    mem: Optional[SharedMemory] = None,
+    output_dir: Optional[str] = None,
+) -> str:
+    """Write a shared-memory snapshot to docs/AI_Ollama_debugs/memories."""
+    directory = Path(output_dir) if output_dir else _default_memory_debug_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    filename = f"shared_memory_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    output_path = directory / filename
+    output_path.write_text(
+        json.dumps(
+            shared_memory_payload(mem), ensure_ascii=False, indent=2, default=str
+        ),
+        encoding="utf-8",
+    )
+    return str(output_path)
 
 
 @tool

@@ -395,6 +395,29 @@ class ProductMasterAgentStreamTests(TestCase):
 class ProductMasterCommandTests(TestCase):
     """The -mp / -mg commands are REPLs that keep the conversation until /q."""
 
+    def test_memory_dump_prefers_domain_manager_shared_memory(self):
+        from apps.core.services.AI.Agents.core.store_shared_memory import SharedMemory
+        from codes.CommandChecker import _resolve_shared_memory_for_dump
+
+        class _SubManager:
+            def __init__(self, mem):
+                self.shared = mem
+
+        class _Agent:
+            def __init__(self):
+                self.shared = SharedMemory()
+                self.last_domain = "product"
+                mem = SharedMemory()
+                mem.turn = 2
+                mem.put("rows_t2_demo_0", "1 row", [{"id": 1}], "demo")
+                self._managers = {"product": _SubManager(mem)}
+
+        mem, label = _resolve_shared_memory_for_dump(_Agent())
+
+        self.assertEqual(label, "product")
+        self.assertEqual(mem.turn, 2)
+        self.assertIn("rows_t2_demo_0", mem.facts)
+
     def test_mp_loop_keeps_conversation_until_quit(self):
         import builtins
         from unittest.mock import patch
@@ -2009,6 +2032,47 @@ class AgentGraphTests(TestCase):
 class ManagerGeneralTests(TestCase):
     """Conversation memory, compaction and slash-command parsing."""
 
+    def test_ingest_plan_keeps_full_query_in_summary(self):
+        from apps.core.services.AI.Agents.core.store_shared_memory import SharedMemory
+
+        mem = SharedMemory()
+        mem.turn = 1
+        long_query = (
+            "SELECT mc.id AS category_id, mc.name AS name, mc.description AS description "
+            "FROM master_categories mc LEFT JOIN master_product_category_attribute_assign mpcaa "
+            "ON mc.id = mpcaa.category_id WHERE mpcaa.id IS NULL ORDER BY mc.id LIMIT 200"
+        )
+        plan = {
+            "agent_results": [
+                {
+                    "ok": True,
+                    "error": "",
+                    "agent": "product_sql_builder",
+                    "tables_used": [
+                        "master_categories",
+                        "master_product_category_attribute_assign",
+                    ],
+                    "queries": [
+                        {
+                            "query": long_query,
+                            "rows": [
+                                {
+                                    "category_id": "x",
+                                    "name": "n",
+                                    "description": "d",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+
+        mem.ingest_plan(plan)
+
+        fact = mem.facts["rows_t1_product_sql_builder_0"]
+        self.assertIn(f"query: {long_query}", fact.summary)
+
     def test_recall_shared_memory_caps_rows(self):
         import json
 
@@ -2028,9 +2092,35 @@ class ManagerGeneralTests(TestCase):
         out = json.loads(recall_shared_memory.invoke({"key": "rows_t1_x_0"}))
 
         self.assertEqual(out["found"], 1)
+        self.assertIsInstance(out["facts"][0]["summary"], list)
+        self.assertEqual(out["facts"][0]["summary"], ["62 rows"])
         self.assertEqual(len(out["facts"][0]["value"]), 20)
         self.assertIn("note", out["facts"][0])
         self.assertIn("20 of 62", out["facts"][0]["note"])
+
+    def test_write_shared_memory_json_writes_snapshot(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from apps.core.services.AI.Agents.core.store_shared_memory import (
+            SharedMemory,
+            write_shared_memory_json,
+        )
+
+        mem = SharedMemory()
+        mem.turn = 2
+        mem.put("rows_t2_demo_0", "1 row", [{"id": 1}], "demo")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output_path = Path(write_shared_memory_json(mem=mem, output_dir=tmp))
+            self.assertTrue(output_path.exists())
+            payload = json.loads(output_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["turn"], 2)
+            self.assertEqual(payload["fact_count"], 1)
+            self.assertEqual(payload["facts"][0]["key"], "rows_t2_demo_0")
+            self.assertIsInstance(payload["facts"][0]["summary"], list)
+            self.assertEqual(payload["facts"][0]["summary"], ["1 row"])
 
     def test_parse_command_table(self):
         from apps.core.services.AI.Agents.core.router import parse_command
@@ -2043,6 +2133,7 @@ class ManagerGeneralTests(TestCase):
         self.assertEqual(parse_command("/dry").name, "dry")
         self.assertEqual(parse_command("/live").name, "live")
         self.assertEqual(parse_command("/help").name, "help")
+        self.assertEqual(parse_command("/memory_check").name, "memory_check")
 
         cmd = parse_command("hello")
         self.assertEqual(
