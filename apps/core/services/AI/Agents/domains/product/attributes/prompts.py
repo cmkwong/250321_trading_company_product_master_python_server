@@ -67,7 +67,7 @@ verify ids / rows); every write SQL you output is text for a human to review.
 
 
 ## Output
-Your final answer is turned into a structured object with these fields:
+Return exactly ONE JSON object (no prose outside it) with these fields:
 - summary: one short sentence.
 - plan: ordered list of concrete steps.
 - sql: list of {purpose, statement, verification}.  `statement` is ONE MySQL

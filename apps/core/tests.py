@@ -804,17 +804,17 @@ class DomainManagerGraphTests(TestCase):
             types, ["HumanMessage", "AIMessage", "ToolMessage", "AIMessage"]
         )
 
-    def test_manager_graph_has_format_node(self):
-        # The manager now forces a structured output via a ``format`` node so a
-        # model that ends with prose still yields a plan (regression for the
-        # "empty Summary after recall_shared_memory" failure).
+    def test_manager_graph_has_no_format_node(self):
+        # The plan is parsed from the model's final JSON answer (see
+        # ``DomainManagerAgent._parse_result``), so the graph must not add a
+        # ``format`` structured-output node (a second model round-trip).
         from apps.core.services.AI.Agents.domains.product import manager as m
 
         agent = m.ProductMasterAgent()
         nodes = set(agent._get_agent().get_graph().nodes.keys())
         self.assertIn("model", nodes)
         self.assertIn("tools", nodes)
-        self.assertIn("format", nodes)
+        self.assertNotIn("format", nodes)
 
     def test_prose_announcing_tool_is_nudged(self):
         # A model that answers "Let me use the X tool" without emitting the call
@@ -998,11 +998,10 @@ class DomainManagerGraphTests(TestCase):
         nodes = set(agent._get_agent().get_graph().nodes.keys())
         self.assertIn("clarify", nodes)
 
-    def test_ask_user_stops_before_format(self):
+    def test_ask_user_stops_before_end(self):
         from langchain_core.messages import AIMessage, HumanMessage
         from langchain_core.tools import tool
 
-        from apps.core.services.AI.Agents.core.engine import DomainPlanModel
         from apps.core.services.AI.Agents.core.graph import build_tool_graph
 
         @tool
@@ -1028,12 +1027,11 @@ class DomainManagerGraphTests(TestCase):
                 return _Bound()
 
             def with_structured_output(self, *args, **kwargs):
-                raise AssertionError("format node must be skipped for ask_user")
+                raise AssertionError("structured output must never be requested")
 
         graph = build_tool_graph(
             _FakeLLM(),
             [ask_user],
-            response_model=DomainPlanModel,
             interrupt_tools=("ask_user",),
         )
         state = graph.invoke({"messages": [HumanMessage(content="hi")]})

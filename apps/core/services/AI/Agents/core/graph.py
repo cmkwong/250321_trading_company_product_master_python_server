@@ -26,28 +26,20 @@ Notes:
 from __future__ import annotations
 
 import json
-from typing import Annotated, Any, Dict, List, Optional, Sequence, Type
+from typing import Annotated, Any, Dict, List, Optional, Sequence
 from operator import add
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
-from pydantic import BaseModel
 
 from .llm import build_usage_call
 
 # Node names are public so streaming and tests reference the same strings.
 MODEL_NODE = "model"
 TOOLS_NODE = "tools"
-FORMAT_NODE = "format"
 NUDGE_NODE = "nudge"
 CLARIFY_NODE = "clarify"
-
-_FORMAT_INSTRUCTION = (
-    "Convert your findings above into the required structured result. "
-    "Use ONLY facts from the conversation and tool results. "
-    "Answer the user question."
-)
 
 # Marker prepended to the corrective message the ``nudge`` node injects when a
 # model writes about a tool call ("Let me use X") without actually emitting one.
@@ -76,9 +68,8 @@ _MAX_TOOL_ROUNDS = 8
 _MAX_REPEAT_CALL_STREAK = 3
 
 
-# Custom state class to hold structured response when using a response model.
+# Custom state class to hold clarification and token-usage records.
 class _State(MessagesState):
-    structured_response: Any
     clarification: str
     usage_calls: Annotated[List[Dict[str, Any]], add]
 
@@ -97,41 +88,6 @@ def call_model(
     call = build_usage_call(response, model=model, agent=agent_name, node=MODEL_NODE)
     return {
         "messages": [response],
-        **({"usage_calls": [call]} if call else {}),
-    }
-
-
-def format_result(
-    state: _State,
-    model: Any,
-    response_model: Optional[Type[BaseModel]],
-    system_prompt: str,
-    agent_name: str,
-):
-    msgs = [*state["messages"], HumanMessage(content=_FORMAT_INSTRUCTION)]
-    if system_prompt:
-        msgs = [SystemMessage(content=system_prompt), *msgs]
-    try:
-        raw = model.with_structured_output(
-            response_model, method="json_schema", include_raw=True
-        ).invoke(msgs)
-        out = raw.get("parsed") if isinstance(raw, dict) else raw
-        raw_message = raw.get("raw") if isinstance(raw, dict) else None
-        call = build_usage_call(
-            raw_message, model=model, agent=agent_name, node=FORMAT_NODE
-        )
-    except TypeError:
-        try:
-            out = model.with_structured_output(
-                response_model, method="json_schema"
-            ).invoke(msgs)
-            call = None
-        except Exception:  # noqa: BLE001
-            return {"structured_response": None}
-    except Exception:  # noqa: BLE001
-        return {"structured_response": None}
-    return {
-        "structured_response": out,
         **({"usage_calls": [call]} if call else {}),
     }
 
@@ -217,7 +173,7 @@ def nudge(state: MessagesState, tools: Sequence[Any]):
 
 
 def clarify(state: _State, interrupt_names: set):
-    """End the turn on an interrupt tool (e.g. ``ask_user``) before ``format``.
+    """End the turn on an interrupt tool (e.g. ``ask_user``) before parsing.
 
     Appends a matching ``ToolMessage`` for every pending ``tool_call`` id so
     the replayed conversation stays valid (plain-text content keeps
@@ -261,7 +217,7 @@ def should_continue(
     to actually make the call, instead of the graph silently ending with no
     tool call and no JSON (the qwen failure mode this loop is built to
     survive).  A call to an interrupt tool (``ask_user``) stops the turn
-    before the ``format`` node so the question reaches the user directly.
+    before the plan is parsed so the question reaches the user directly.
     """
     last = state["messages"][-1]
     if getattr(last, "tool_calls", None):
@@ -277,7 +233,7 @@ def should_continue(
             return END
         return "tools"
     msgs = state["messages"]
-    # Already nudged once; let the format node / END take the result.
+    # Already nudged once; let END take the result.
     if (
         len(msgs) >= 2
         and getattr(msgs[-2], "type", None) == "human"
@@ -293,7 +249,6 @@ def build_tool_graph(
     model: Any,
     tools: Sequence[Any],
     system_prompt: str = "",
-    response_model: Optional[Type[BaseModel]] = None,
     interrupt_tools: Sequence[str] = (),
 ):
     """Compile a ReAct-style tool-calling graph with token-usage capture."""
@@ -304,7 +259,7 @@ def build_tool_graph(
     # node.
     bound_names = {getattr(t, "name", None) for t in tools}
     interrupt_names = {str(n) for n in (interrupt_tools or ())} & bound_names
-    interrupt_enabled = bool(response_model) and bool(interrupt_names)
+    interrupt_enabled = bool(interrupt_names)
     agent_name = str(getattr(model, "model", None) or "agent")
 
     graph = StateGraph(_State)
@@ -313,25 +268,14 @@ def build_tool_graph(
         lambda state: call_model(state, model, bound, system_prompt, agent_name),
     )
     graph.add_edge(START, MODEL_NODE)
-    end_target = END
-
-    if response_model:
-        graph.add_node(
-            FORMAT_NODE,
-            lambda state: format_result(
-                state, model, response_model, system_prompt, agent_name
-            ),
-        )
-        graph.add_edge(FORMAT_NODE, END)
-        end_target = FORMAT_NODE
 
     if not tools:
-        graph.add_edge(MODEL_NODE, end_target)
+        graph.add_edge(MODEL_NODE, END)
         return graph.compile()
 
     graph.add_node(NUDGE_NODE, lambda state: nudge(state, tools))
     graph.add_node(TOOLS_NODE, ToolNode(tools))
-    path_map = {"tools": TOOLS_NODE, "nudge": NUDGE_NODE, END: end_target}
+    path_map = {"tools": TOOLS_NODE, "nudge": NUDGE_NODE, END: END}
     if interrupt_enabled:
         graph.add_node(CLARIFY_NODE, lambda state: clarify(state, interrupt_names))
         graph.add_edge(CLARIFY_NODE, END)

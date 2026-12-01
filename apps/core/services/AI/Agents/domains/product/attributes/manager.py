@@ -8,13 +8,11 @@ model``) for attribute create/assign work, plus the ``manage_product_attributes`
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
 
 from langchain_core.tools import tool
 
 from apps.core.services.AI.Agents.core.agent import ToolLoopAgent
 from apps.core.services.AI.Agents.core.contracts import (
-    SqlDraft,
     as_sql_list,
     as_str_list,
     dump_agent_result,
@@ -47,14 +45,6 @@ def _format_attributes(result: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-class AttributePlan(BaseModel):
-    summary: str = Field(default="", description="One short sentence")
-    plan: List[str] = Field(default_factory=list, description="Ordered concrete steps")
-    sql: List[SqlDraft] = Field(default_factory=list)
-    missing_data: List[str] = Field(default_factory=list)
-    risks: List[str] = Field(default_factory=list)
-
-
 class ProductAttributesAgent(ToolLoopAgent):
     """Tool-calling sub-agent for attribute create/assign work.
 
@@ -65,7 +55,6 @@ class ProductAttributesAgent(ToolLoopAgent):
 
     TOOLS = ATTRIBUTE_TOOLS
     SYSTEM_PROMPT = ATTRIBUTE_SYSTEM_PROMPT
-    RESPONSE_MODEL = AttributePlan
 
     def _build_human_message(self, task: str) -> str:
         return (

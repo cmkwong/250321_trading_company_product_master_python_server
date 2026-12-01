@@ -46,7 +46,7 @@ from .contracts import (
 
 
 class DomainPlanModel(BaseModel):
-    """The single structured plan type the manager graph forces via ``format``.
+    """The single structured plan type the manager graph produces.
 
     Carries the seven model-authored fields (``answer``, ``summary``, ``plan``,
     ``sql``, ``missing_data``, ``risks``, ``intent``) plus the engine-authored
@@ -293,7 +293,6 @@ class DomainManagerAgent(ConversationMemory):
                 self.llm,
                 tools,
                 prompt,
-                response_model=DomainPlanModel,
                 interrupt_tools=(ASK_USER_TOOL_NAME,),
             )
             self._agent_mode = self.mode
@@ -512,13 +511,13 @@ class DomainManagerAgent(ConversationMemory):
         """Normalise an agent result dict into a guarded DomainPlanModel."""
         structured = result.get("structured_response")
         if structured is not None and not isinstance(structured, dict):
-            # The graph's ``format`` node returns a Pydantic model; normalise it
+            # A caller/test may pass a pre-parsed Pydantic model; normalise it
             # to a plain dict so ``_normalise_plan`` can read the fields.
             model_dump = getattr(structured, "model_dump", None)
             structured = model_dump() if callable(model_dump) else None
 
-        # The ``clarify`` node (ask_user) ends the turn before ``format``: the
-        # question is stored directly and must surface as an awaiting-input plan.
+        # The ``clarify`` node (ask_user) ends the turn before a plan is parsed:
+        # the question is stored directly and must surface as an awaiting-input plan.
         clarification = str(result.get("clarification") or "").strip()
         if clarification:
             plan = _normalise_plan(None)

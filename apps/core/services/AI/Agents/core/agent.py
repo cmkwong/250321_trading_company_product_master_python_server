@@ -10,7 +10,7 @@ conversation memory and guardrails.
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Type
+from typing import Any, List, Optional
 from langgraph.func import task
 from pydantic import BaseModel
 
@@ -33,7 +33,6 @@ class ToolLoopAgent:
 
     TOOLS = ()
     SYSTEM_PROMPT = ""
-    RESPONSE_MODEL: Optional[Type[BaseModel]] = None
     USE_SHARED_MEMORY = True  # new
     DEFAULT_MODEL_NAME = DEFAULT_MODEL
     DEFAULT_RECURSION_LIMIT = 25
@@ -67,7 +66,6 @@ class ToolLoopAgent:
                 self.llm,
                 tools,
                 prompt,
-                response_model=self.RESPONSE_MODEL,
             )
         return self._agent
 
