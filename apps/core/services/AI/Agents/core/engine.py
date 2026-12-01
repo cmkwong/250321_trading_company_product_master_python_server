@@ -34,6 +34,7 @@ from .store_conversation import ConversationMemory, render_turn
 from .store_shared_memory import bind_memory
 from .streaming import HEARTBEAT_SECONDS, stream_agent
 from .plan_tools import ASK_USER_TOOL_NAME
+from . import settings as _settings
 from .contracts import (
     AgentResult,
     SqlStep,
@@ -162,6 +163,8 @@ def _rows_answer(row_count: int, rows: List[Dict[str, Any]]) -> str:
 def format_plan(
     plan: Any,
     executed: Optional[List[Dict[str, Any]]] = None,
+    *,
+    show_subagent_answers: Optional[bool] = None,
 ) -> str:
     """Render a plan as human-readable text.
 
@@ -170,6 +173,11 @@ def format_plan(
     reminds the user that write statements are only run via ``/act``.
     """
     plan = plan_dict(plan)
+    show_worker_answers = (
+        _settings.show_subagent_answers()
+        if show_subagent_answers is None
+        else bool(show_subagent_answers)
+    )
     lines = []
     if plan.get("answer"):
         lines.append(f"Answer: {plan['answer']}")
@@ -196,7 +204,7 @@ def format_plan(
             status = "executed" if wr.get("executed") else "NOT executed"
             lines.append(f"\n[{wr.get('agent', '?')}] {wr.get('summary', '')}")
             lines.append(f"  (status: {status})")
-            if wr.get("answer"):
+            if wr.get("answer") and (show_worker_answers or not plan.get("answer")):
                 lines.append(f"  Answer: {wr['answer']}")
             if wr.get("error"):
                 lines.append(f"  error: {wr['error']}")
@@ -357,6 +365,7 @@ class DomainManagerAgent(ConversationMemory):
             out.append({"role": role, "content": text})
         return out
 
+    # Finalize a single turn by parsing its result and updating shared memory.
     def _finalize_turn(self, result: Dict[str, Any], start: int) -> Dict[str, Any]:
         """Parse + render one turn's result into its plan and summary text."""
         plan = self._parse_result(self._turn_messages(result, start))

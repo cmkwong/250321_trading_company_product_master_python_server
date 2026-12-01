@@ -64,11 +64,6 @@ one, still write the SQL and say so in missing_data.
 - MySQL 8, uppercase keywords, ONE statement, no SQL comments (the guard rejects
   `--`, `#`, `/* */`).
 - Single-quote literals; escape inner quotes as ''.
-- Read-only: never draft INSERT/UPDATE/DELETE/DDL.
-- Do not use the read-guard's blocked words even as aliases: insert, update,
-  delete, replace, drop, alter, create, truncate, rename, grant, revoke, call,
-  execute, prepare, deallocate, set, use, lock, unlock, handler, load, outfile,
-  dumpfile, into, sleep, benchmark, get_lock, release_lock.
 
 ## Output contract ??exactly ONE JSON object (no prose, no fences)
 - answer: the direct reply (count + values, or "none"), in the user's language.

@@ -676,6 +676,27 @@ class ManagerDelegationTests(TestCase):
         self.assertIn("manage_product_attributes", manager_names)
         self.assertTrue(attribute_builders <= agent_names)
 
+    def test_manager_prompt_does_not_leak_subagent_tools(self):
+        from apps.core.services.AI.Agents.domains.product import prompts
+        from apps.core.services.AI.Agents.domains.product.attributes.tools import (
+            ATTRIBUTE_TOOLS,
+        )
+
+        manager_names = {
+            "fetch_category_tree",
+            "fetch_attribute_catalog",
+            "fetch_attribute_assignments",
+            "suggest_category_attributes",
+        }
+        agent_names = {t.name for t in ATTRIBUTE_TOOLS}
+
+        # The manager must route to the sub-agent, not call its internal tools:
+        # each name really is a sub-agent tool, and none may leak into the
+        # manager's SYSTEM_PROMPT.
+        for name in manager_names:
+            self.assertIn(name, agent_names)
+            self.assertNotIn(f"`{name}`", prompts.SYSTEM_PROMPT)
+
     def test_human_message_includes_images(self):
         from apps.core.services.AI.Agents.domains.product import manager as m
 
@@ -2413,6 +2434,62 @@ class ManagerGeneralTests(TestCase):
         mem.record("a", {"summary": "b"})
         mem.reset()
         self.assertEqual(mem.messages, [])
+
+    def test_format_plan_hides_subagent_answer_by_default(self):
+        from apps.core.services.AI.Agents.core.engine import format_plan
+
+        plan = {
+            "answer": "Main consolidated answer.",
+            "summary": "s",
+            "agent_results": [
+                {
+                    "agent": "product_sql_builder",
+                    "summary": "q",
+                    "answer": "Worker prose answer.",
+                }
+            ],
+        }
+        text = format_plan(plan)
+        self.assertIn("Answer: Main consolidated answer.", text)
+        self.assertNotIn("Worker prose answer.", text)
+
+    def test_format_plan_shows_subagent_answer_when_enabled(self):
+        from unittest.mock import patch
+
+        from apps.core.services.AI.Agents.core.engine import format_plan
+
+        plan = {
+            "answer": "Main consolidated answer.",
+            "summary": "s",
+            "agent_results": [
+                {
+                    "agent": "product_sql_builder",
+                    "summary": "q",
+                    "answer": "Worker prose answer.",
+                }
+            ],
+        }
+        with patch.dict("os.environ", {"AI_SHOW_SUBAGENT_ANSWERS": "1"}):
+            text = format_plan(plan)
+        self.assertIn("Answer: Main consolidated answer.", text)
+        self.assertIn("Worker prose answer.", text)
+
+    def test_format_plan_shows_subagent_answer_when_main_empty(self):
+        from apps.core.services.AI.Agents.core.engine import format_plan
+
+        plan = {
+            "answer": "",
+            "summary": "s",
+            "agent_results": [
+                {
+                    "agent": "product_sql_builder",
+                    "summary": "q",
+                    "answer": "Worker prose answer.",
+                }
+            ],
+        }
+        text = format_plan(plan)
+        self.assertIn("Worker prose answer.", text)
 
 
 class GeneralRoutingTests(TestCase):

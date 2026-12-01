@@ -188,49 +188,163 @@ def _quote_write_value(value: Any) -> str:
     return sqlguard._sql_literal(value)
 
 
+def _resolve_write_table(table: str) -> Tuple[str, Dict[str, Any]]:
+    """Check the table is write-allowed and return (clean_table_name, schema_fields)."""
+    table = (table or "").strip()
+    write_tables = settings.WRITE_ALLOWED_TABLES
+    if table not in write_tables:
+        raise MasterApiError(
+            f"Table not allowed for writing: {table}",
+            hint=f"Allowed tables: {', '.join(write_tables)}",
+        )
+    fields = schema_catalog.extract_table_fields(table) or {}
+    if not fields:
+        raise MasterApiError(
+            f"schema not found for {table}", hint="Check the table name."
+        )
+    return table, fields
+
+
+def _normalize_columns(
+    data: Optional[Dict[str, Any]],
+    fields: Dict[str, Any],
+    table: str,
+    *,
+    empty_msg: str,
+    empty_hint: str,
+) -> Dict[str, Any]:
+    """Strip column names, reject empty input, and reject columns not in the schema."""
+    data = {str(k).strip(): v for k, v in (data or {}).items() if str(k).strip()}
+    if not data:
+        raise MasterApiError(empty_msg, hint=empty_hint)
+    unknown = [k for k in data if k not in fields]
+    if unknown:
+        raise MasterApiError(
+            f"unknown columns for {table}: {', '.join(unknown)}",
+            hint=f"Known fields: {', '.join(fields.keys())}",
+        )
+    return data
+
+
+def _build_payload(
+    table: str,
+    sql: str,
+    verb: str,
+    *,
+    verification_before: str = "",
+    verification_after: str = "",
+    **extra: Any,
+) -> str:
+    """Run the write-only guard and build the JSON string both tools return."""
+    sqlguard.assert_write_only(sql, verbs=(verb,))
+    return json.dumps(
+        {
+            "ok": True,
+            "table": table,
+            **extra,
+            "sql": sql,
+            "verification_before": verification_before,
+            "verification_after": verification_after,
+            "note": f"Review this {verb} before switching to /act mode.",
+        },
+        ensure_ascii=False,
+    )
+
+
+def _expand_rows(values: Dict[str, Any]) -> Tuple[List[str], List[List[Any]]]:
+    """Turn column-oriented values (lists, or scalars that are broadcast) into rows."""
+    list_lens = {c: len(v) for c, v in values.items() if isinstance(v, (list, tuple))}
+    if list_lens:
+        distinct = set(list_lens.values())
+        if len(distinct) != 1:
+            raise MasterApiError(
+                f"list length mismatch: {list_lens}",
+                hint="All column lists must have the same number of items.",
+            )
+        n_rows = distinct.pop()
+    else:
+        n_rows = 1  # all scalars -> single row
+
+    if n_rows == 0:
+        raise MasterApiError(
+            "empty value lists", hint="Provide at least one value per column."
+        )
+
+    cols = list(values.keys())
+    rows = [
+        [v[i] if isinstance(v := values[c], (list, tuple)) else v for c in cols]
+        for i in range(n_rows)
+    ]
+    return cols, rows
+
+
+def _dedupe_rows(rows: List[List[Any]]) -> List[List[Any]]:
+    """Drop exact duplicate rows and keep the first occurrence."""
+    seen, unique = set(), []
+    for r in rows:
+        key = json.dumps(r, sort_keys=True, default=str)
+        if key not in seen:
+            seen.add(key)
+            unique.append(r)
+    return unique
+
+
 @tool
-def build_insert_sql(table: str, values: Dict[str, Any]) -> str:
-    """Draft ONE INSERT for a write-allowed master table. Returns SQL text for review in /plan mode; nothing is executed. Columns are validated against the Node schema files."""
+def build_insert_sql(table: str, values: Dict[str, List[Any]]) -> str:
+    """
+    Draft ONE multi-row INSERT for a write-allowed master table.
+    Nothing is executed; the SQL is returned for review in /plan mode.
+    Columns are validated against the Node schema files.
+
+    `values` is column-oriented: each key is a column name and each value is a list.
+    All lists must have the same length. Row i is built from the i-th element of every list.
+    A scalar value is broadcast to every row.
+
+    Example (2 rows):
+      table  = "master_product_category_attribute_assign"
+      values = {
+        "attribute_id": ["attr-1", "attr-2"],
+        "category_id":  ["cat-1",  "cat-2"]
+      }
+    """
     try:
-        table = (table or "").strip()
-        write_tables = settings.WRITE_ALLOWED_TABLES
-        if table not in write_tables:
-            raise MasterApiError(
-                f"Table not allowed for writing: {table}",
-                hint=f"Allowed tables: {', '.join(write_tables)}",
+        table, fields = _resolve_write_table(table)
+        values = _normalize_columns(
+            values,
+            fields,
+            table,
+            empty_msg="no values provided",
+            empty_hint='Pass at least one column, e.g. {"col": [v1, v2]}.',
+        )
+
+        cols, rows = _expand_rows(values)
+        total = len(rows)
+        rows = _dedupe_rows(rows)
+
+        values_sql = ",\n  ".join(
+            "(" + ", ".join(_quote_write_value(v) for v in r) + ")" for r in rows
+        )
+        sql = f"INSERT INTO {table} ({', '.join(cols)})\nVALUES\n  {values_sql};"
+
+        # Match the exact rows if possible; fall back to the latest N when NULLs are present
+        if any(v is None for r in rows for v in r):
+            order_col = "created_at" if "created_at" in fields else "id"
+            verification_after = (
+                f"SELECT * FROM {table} ORDER BY {order_col} DESC LIMIT {len(rows)};"
             )
-        fields = schema_catalog.extract_table_fields(table) or {}
-        if not fields:
-            raise MasterApiError(
-                f"schema not found for {table}", hint="Check the table name."
+        else:
+            verification_after = (
+                f"SELECT * FROM {table}\n"
+                f"WHERE ({', '.join(cols)}) IN (\n  {values_sql}\n);"
             )
-        values = {
-            str(k).strip(): v for k, v in (values or {}).items() if str(k).strip()
-        }
-        if not values:
-            raise MasterApiError(
-                "no values provided", hint="Pass at least one column: value pair."
-            )
-        unknown = [k for k in values if k not in fields]
-        if unknown:
-            raise MasterApiError(
-                f"unknown columns for {table}: {', '.join(unknown)}",
-                hint=f"Known fields: {', '.join(fields.keys())}",
-            )
-        cols = list(values.keys())
-        vals = [_quote_write_value(values[c]) for c in cols]
-        sql = f"INSERT INTO {table} ({', '.join(cols)})\nVALUES ({', '.join(vals)});"
-        sqlguard.assert_write_only(sql, verbs=("INSERT",))
-        return json.dumps(
-            {
-                "ok": True,
-                "table": table,
-                "sql": sql,
-                "verification_before": "",
-                "verification_after": f"SELECT * FROM {table} ORDER BY id DESC LIMIT 1;",
-                "note": "Review this INSERT before switching to /act mode.",
-            },
-            ensure_ascii=False,
+
+        return _build_payload(
+            table,
+            sql,
+            "INSERT",
+            verification_after=verification_after,
+            row_count=len(rows),
+            duplicates_removed=total - len(rows),
         )
     except MasterApiError as exc:
         return _tool_error(exc)
@@ -238,54 +352,37 @@ def build_insert_sql(table: str, values: Dict[str, Any]) -> str:
 
 @tool
 def build_update_sql(table: str, set_values: Dict[str, Any], where: str = "") -> str:
-    """Draft ONE UPDATE for a write-allowed master table. `where` is required (no full-table updates). Returns SQL text for review; nothing is executed."""
+    """
+    Draft ONE UPDATE for a write-allowed master table. `where` is required (no full-table updates).
+    Returns SQL text for review; nothing is executed.
+    """
     try:
-        table = (table or "").strip()
-        write_tables = settings.WRITE_ALLOWED_TABLES
-        if table not in write_tables:
-            raise MasterApiError(
-                f"Table not allowed for writing: {table}",
-                hint=f"Allowed tables: {', '.join(write_tables)}",
-            )
-        fields = schema_catalog.extract_table_fields(table) or {}
-        if not fields:
-            raise MasterApiError(
-                f"schema not found for {table}", hint="Check the table name."
-            )
-        set_values = {
-            str(k).strip(): v for k, v in (set_values or {}).items() if str(k).strip()
-        }
-        if not set_values:
-            raise MasterApiError(
-                "no set_values provided", hint="Pass columns to update."
-            )
-        unknown = [k for k in set_values if k not in fields]
-        if unknown:
-            raise MasterApiError(
-                f"unknown columns for {table}: {', '.join(unknown)}",
-                hint=f"Known fields: {', '.join(fields.keys())}",
-            )
+        table, fields = _resolve_write_table(table)
+        set_values = _normalize_columns(
+            set_values,
+            fields,
+            table,
+            empty_msg="no set_values provided",
+            empty_hint="Pass columns to update.",
+        )
+
         where = (where or "").strip()
         if not where:
             raise MasterApiError(
                 "UPDATE requires a WHERE clause",
                 hint="Provide a `where` condition to avoid a full-table update.",
             )
+
         sets = ", ".join(
-            f"{c} = {_quote_write_value(set_values[c])}" for c in set_values
+            f"{c} = {_quote_write_value(v)}" for c, v in set_values.items()
         )
         sql = f"UPDATE {table}\nSET {sets}\nWHERE {where};"
-        sqlguard.assert_write_only(sql, verbs=("UPDATE",))
-        return json.dumps(
-            {
-                "ok": True,
-                "table": table,
-                "sql": sql,
-                "verification_before": f"SELECT * FROM {table} WHERE {where};",
-                "verification_after": "",
-                "note": "Review this UPDATE before switching to /act mode.",
-            },
-            ensure_ascii=False,
+
+        return _build_payload(
+            table,
+            sql,
+            "UPDATE",
+            verification_before=f"SELECT * FROM {table} WHERE {where};",
         )
     except MasterApiError as exc:
         return _tool_error(exc)
@@ -451,6 +548,3 @@ PLAN_TOOLS = [
     search_web,
     ask_user,
 ]
-
-
-

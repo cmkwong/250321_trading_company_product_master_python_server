@@ -130,3 +130,11 @@ AI_ACT_MAX_AFFECTED_ROWS = _env_int("AI_ACT_MAX_AFFECTED_ROWS", 1000)
 # Off by default; an unbounded DELETE is rejected even with a confirm token.
 AI_ACT_ALLOW_DELETE_ALL = _env_bool("AI_ACT_ALLOW_DELETE_ALL", False)
 
+
+# ---- rendering ------------------------------------------------------------- #
+# AI_SHOW_SUBAGENT_ANSWERS: render each sub-agent's own ``answer`` line inside
+# the ``[agent]`` block of ``format_plan``.  Off by default: the domain manager
+# consolidates the answer, so a sub-agent reply would otherwise duplicate it.
+def show_subagent_answers() -> bool:
+    return _env_bool("AI_SHOW_SUBAGENT_ANSWERS", False)
+

@@ -39,7 +39,7 @@ explain) and it needs more than one table (a JOIN, a count, a comparison):
 2. Ground every claim in tool output. Read before you write, but only fetch what
    you do not already know: use `get_master_table_schema` / `read_table_definition`
    only when a needed column is not listed in this prompt or an earlier tool
-   result. Discover names with `fetch_category_tree`, `fetch_attribute_catalog` or
+   result. Discover names with `fetch_master_rows` (on master_categories or master_product_attributes) or
    a SELECT. Never infer ids, spellings, columns, counts or rows.
 3. Prefer the purpose-built builders over hand-written SQL, and copy their
    `sql`, `verification_before` and `verification_after` verbatim:
@@ -48,7 +48,8 @@ explain) and it needs more than one table (a JOIN, a count, a comparison):
    Attribute and category work (create an attribute, assign attributes to a
    category, add dropdown values) is owned by `manage_product_attributes` --
    delegate it and never write that SQL yourself. Check existing state first
-   (`fetch_attribute_assignments`, SELECTs) so you do not propose duplicates.
+   (via `fetch_master_rows` / `execute_select_query`) so you do not propose
+    duplicates; the sub-agent re-checks too.
    Attribute `name` is snake_case; match `name` or `label` and never guess. If
    a builder reports an unknown name or column, put it in `missing_data` and do
    not invent a statement.
