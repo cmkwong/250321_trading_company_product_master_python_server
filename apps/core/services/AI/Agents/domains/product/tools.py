@@ -23,10 +23,12 @@ from apps.core.services.AI.Agents.domains.product.web_research.manager import (
     research_product_web,
 )
 
-# Public alias so downstream code (``manager.ACT_TOOLS``) keeps working.
+# Public alias so downstream code (``manager.ACT_TOOLS``) keeps working.  Only
+# the two row-affecting tools (execute_update_query / execute_delete_query) are
+# mode-gated; the engine unions these back onto PLAN_TOOLS in act mode.
 ACT_TOOLS = _ACT_TOOLS
 
-# Sub-agents the manager delegates to in /plan mode.
+# Sub-agents the manager delegates to (available in every mode).
 SUBAGENT_TOOLS = [
     rename_product_with_seo,
     research_product_web,
@@ -34,5 +36,5 @@ SUBAGENT_TOOLS = [
     build_product_sql,
 ]
 
-# Tools the manager agent may call directly in /plan mode (sub-agents + shared).
+# Tools the manager agent may call directly (sub-agents + shared read/build tools).
 PLAN_TOOLS = SUBAGENT_TOOLS + SHARED_PLAN_TOOLS

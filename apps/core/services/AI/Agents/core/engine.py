@@ -46,6 +46,26 @@ from .contracts import (
 )
 
 
+def _merge_tools(*groups):
+    """Merge tool groups, keeping the first occurrence of each tool name.
+
+    Act mode should expose everything plan mode can do (reads, builders,
+    sub-agents, ``ask_user``) *plus* the write tools, so we union rather than
+    replace.  De-duplication by ``tool.name`` keeps ``build_tool_graph`` from
+    binding the same tool twice.
+    """
+    merged = []
+    seen = set()
+    for group in groups:
+        for tool in group or ():
+            name = getattr(tool, "name", None) or repr(tool)
+            if name in seen:
+                continue
+            seen.add(name)
+            merged.append(tool)
+    return merged
+
+
 class DomainPlanModel(BaseModel):
     """The single structured plan type the manager graph produces.
 
@@ -294,7 +314,10 @@ class DomainManagerAgent(ConversationMemory):
     def _get_agent(self):
         if self._agent is None or self._agent_mode != self.mode:
             if self.mode == "act":
-                tools, prompt = self.ACT_TOOLS, self.ACT_PROMPT
+                tools, prompt = (
+                    _merge_tools(self.PLAN_TOOLS, self.ACT_TOOLS),
+                    self.ACT_PROMPT,
+                )
             else:
                 tools, prompt = self.PLAN_TOOLS, self.PLAN_PROMPT
             self._agent = build_tool_graph(
@@ -434,10 +457,13 @@ class DomainManagerAgent(ConversationMemory):
             lines.append(plan_text)
         if self.mode == "act":
             lines.append(
-                "\nYou are in ACT mode. Execute the approved plan above using the "
-                "execute_* tools and report the actual affected rows. Do not invent "
-                "new statements. If the approved plan contains no SQL, report its "
-                "result and do not invent statements."
+                "\nYou are in ACT mode. You have every plan-mode tool (read, "
+                "schema, build, sub-agent and ask_user) plus "
+                "`execute_update_query` and `execute_delete_query`. Execute the "
+                "approved plan above verbatim using the execute_* tools and report "
+                "the actual affected rows; use the read tools only to verify. Do "
+                "not invent new statements. If the approved plan contains no SQL, "
+                "report its result and do not invent statements."
             )
         else:
             lines.append(

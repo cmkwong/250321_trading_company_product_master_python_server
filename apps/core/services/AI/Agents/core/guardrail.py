@@ -50,9 +50,13 @@ FORBIDDEN_SQL_VERBS = (
     "REPLACE",
 )
 
-# Verbs allowed per mode.
+# Verbs allowed per mode.  Plan mode only *drafts* statements (they are surfaced
+# for review and re-guarded under ``act`` before execution), so INSERT/UPDATE/
+# DELETE drafts are all permitted there; DDL is rejected unconditionally above.
+# Only ``act`` actually executes, and ``draft`` (sub-agent outputs) stays
+# INSERT-only for safety.
 _MODE_WRITE_VERBS = {
-    "plan": ("SELECT", "INSERT", "UPDATE"),
+    "plan": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "act": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "draft": ("SELECT", "INSERT"),
 }
@@ -347,7 +351,12 @@ def assert_plan_sql(
 
 
 def assert_plan_read_only(plan: Dict[str, Any]) -> Dict[str, Any]:
-    """Backward-compatible alias for the plan-mode guardrail."""
+    """Backward-compatible alias for the plan-mode guardrail.
+
+    Despite the legacy name, plan mode is not fully read-only: INSERT/UPDATE/
+    DELETE drafts are kept for human review (only DDL is removed) and are never
+    executed until ``/act`` re-checks them under ``mode="act"``.
+    """
     return assert_plan_sql(plan, mode="plan")
 
 

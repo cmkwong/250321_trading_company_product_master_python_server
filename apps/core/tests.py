@@ -125,7 +125,7 @@ class ProductMasterToolTests(TestCase):
         self.assertFalse(data["ok"])
         self.assertIn("category not found", data["error"])
 
-    def test_plan_guard_keeps_update_removes_delete_and_ddl(self):
+    def test_plan_guard_keeps_delete_removes_ddl(self):
         from apps.core.services.AI.Agents.core.engine import assert_plan_read_only
 
         plan = {
@@ -155,14 +155,28 @@ class ProductMasterToolTests(TestCase):
         cleaned = assert_plan_read_only(plan)
         statements = [step["statement"] for step in cleaned["sql"]]
         self.assertIn("SELECT 1;", statements)
-        # UPDATE is kept for review in plan mode; DELETE and DDL are removed.
+        # Plan mode only drafts; INSERT/UPDATE/DELETE are all kept for review.
         self.assertTrue(any("UPDATE master_categories" in s for s in statements))
-        self.assertFalse(any("DELETE" in s for s in statements))
+        self.assertTrue(any("DELETE" in s for s in statements))
         self.assertTrue(any("DROP" in r for r in cleaned["risks"]))
-        self.assertTrue(any("DELETE" in r for r in cleaned["risks"]))
         skipped_verbs = {s["verb"] for s in cleaned.get("skipped_sql", [])}
         self.assertIn("DROP", skipped_verbs)
-        self.assertIn("DELETE", skipped_verbs)
+        self.assertNotIn("DELETE", skipped_verbs)
+
+    def test_plan_mode_allows_delete_without_where_draft(self):
+        from apps.core.services.AI.Agents.core import guardrail
+
+        plan = {
+            "sql": [{"statement": "DELETE FROM master_categories;"}],
+            "risks": [],
+        }
+        cleaned = guardrail.assert_plan_sql(plan, mode="plan")
+        # A WHERE-less DELETE is a draft in plan mode and is kept for review...
+        self.assertEqual(len(cleaned["sql"]), 1)
+        # ...but act mode still rejects it without a confirm token.
+        act = guardrail.assert_plan_sql(plan, mode="act")
+        self.assertEqual(act["sql"], [])
+        self.assertTrue(any("WHERE" in r for r in act["risks"]))
 
     def test_execute_select_rejects_write_statements(self):
         from unittest.mock import patch
@@ -1320,6 +1334,7 @@ class ActModeTests(TestCase):
         self.assertFalse(any("DROP" in s for s in statements))
 
     def test_agent_mode_selects_tools(self):
+        from apps.core.services.AI.Agents.core.engine import _merge_tools
         from apps.core.services.AI.Agents.domains.product import manager as m
 
         plan_names = {t.name for t in m.PLAN_TOOLS}
@@ -1328,6 +1343,50 @@ class ActModeTests(TestCase):
         self.assertIn("execute_delete_query", act_names)
         self.assertNotIn("execute_update_query", plan_names)
         self.assertNotIn("execute_delete_query", plan_names)
+
+        # The engine unions plan tools back into act mode, so the model keeps
+        # every read/draft/sub-agent tool and gains only the two write tools.
+        merged_names = {t.name for t in _merge_tools(m.PLAN_TOOLS, m.ACT_TOOLS)}
+        self.assertTrue(plan_names <= merged_names)
+        self.assertIn("execute_select_query", merged_names)
+        self.assertIn("ask_user", merged_names)
+        self.assertIn("build_product_sql", merged_names)
+        self.assertIn("execute_update_query", merged_names)
+        self.assertIn("execute_delete_query", merged_names)
+
+    def test_act_agent_binds_plan_and_write_tools(self):
+        from unittest.mock import patch
+
+        from apps.core.services.AI.Agents.core import engine
+        from apps.core.services.AI.Agents.domains.product import manager as m
+
+        captured = {}
+
+        def fake_build(graph_llm, tools, prompt, interrupt_tools=None):
+            captured["tools"] = tools
+            return ("fake_graph",)
+
+        with patch.object(engine, "build_tool_graph", side_effect=fake_build):
+            m.ProductMasterAgent(mode="act")._get_agent()
+
+        act_names = {getattr(t, "name", None) for t in captured["tools"]}
+        plan_names = {t.name for t in m.PLAN_TOOLS}
+        self.assertIn("execute_update_query", act_names)
+        self.assertIn("execute_delete_query", act_names)
+        self.assertTrue(plan_names <= act_names)
+
+        captured2 = {}
+
+        def fake_build2(graph_llm, tools, prompt, interrupt_tools=None):
+            captured2["tools"] = tools
+            return ("fake_graph",)
+
+        with patch.object(engine, "build_tool_graph", side_effect=fake_build2):
+            m.ProductMasterAgent(mode="plan")._get_agent()
+
+        plan_bound = {getattr(t, "name", None) for t in captured2["tools"]}
+        self.assertNotIn("execute_update_query", plan_bound)
+        self.assertNotIn("execute_delete_query", plan_bound)
 
     def test_execute_plan_batch_routes_all_statements_in_one_call(self):
         from unittest.mock import patch

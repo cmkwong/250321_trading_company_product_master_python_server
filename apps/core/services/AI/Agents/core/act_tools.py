@@ -1,9 +1,14 @@
-"""Execution tools for the product-master agent (``/act`` mode).
+"""Database-write execution tools (``ACT_TOOLS``).
 
-These tools run *approved* write statements through the Node server's guarded
-endpoints and verify with read-only SELECTs.  They are only wired into the
-agent when it is constructed in ``act`` mode, so a normal ``/plan`` request can
-never write data.
+``ACT_TOOLS`` holds only the two row-affecting tools the model may call:
+``execute_update_query`` (INSERT/UPDATE) and ``execute_delete_query`` (DELETE).
+They run *approved* write statements through the Node server's guarded
+endpoints and are only wired into the agent in ``act`` mode.
+
+``execute_plan`` (below) is a plain function that executes a reviewed plan
+deterministically through those same guarded endpoints; it is callable from any
+mode, so the read/draft tools stay available everywhere and only the two
+write tools are mode-gated.
 """
 
 from __future__ import annotations
@@ -17,7 +22,6 @@ from . import settings as _settings
 from .contracts import MasterApiError, _tool_error, plan_dict
 from . import guardrail as _guardrail
 from . import master_api, sql as sqlguard
-from .plan_tools import execute_select_query
 
 
 @tool
@@ -81,8 +85,10 @@ def execute_delete_query(query: str, confirm: str = "") -> str:
         return _tool_error(exc)
 
 
-# Tools the manager may call directly in /act mode.
-ACT_TOOLS = [execute_select_query, execute_update_query, execute_delete_query]
+# Tools the manager may call directly in /act mode.  Read/draft/sub-agent tools
+# stay in PLAN_TOOLS and are merged back in by the engine, so only the two
+# row-affecting tools are mode-gated here.
+ACT_TOOLS = [execute_update_query, execute_delete_query]
 
 _ROUTE = {
     "SELECT": "select",
