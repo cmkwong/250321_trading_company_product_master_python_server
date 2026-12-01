@@ -178,7 +178,17 @@ def execute_select_query(query: str, limit: int = 100) -> str:
         return _tool_error(exc)
 
 
+_UUID_EXPR = "UUID()"
+
+
+def _is_uuid_expr(value: Any) -> bool:
+    """True when a value is the raw ``UUID()`` SQL expression (unquoted)."""
+    return isinstance(value, str) and value.strip().upper() == "UUID()"
+
+
 def _quote_write_value(value: Any) -> str:
+    if _is_uuid_expr(value):
+        return "UUID()"
     if isinstance(value, bool):
         return "1" if value else "0"
     if value is None:
@@ -189,14 +199,21 @@ def _quote_write_value(value: Any) -> str:
 
 
 def _resolve_write_table(table: str) -> Tuple[str, Dict[str, Any]]:
-    """Check the table is write-allowed and return (clean_table_name, schema_fields)."""
-    table = (table or "").strip()
-    write_tables = settings.WRITE_ALLOWED_TABLES
-    if table not in write_tables:
+    """Check the table is write-allowed and return (clean_table_name, schema_fields).
+
+    The name is canonicalised first (singular/plural toggle, fuzzy match), so a
+    mistyped name such as ``master_product_attribute`` resolves to
+    ``master_product_attributes`` instead of failing.
+    """
+    raw = (table or "").strip()
+    canonical = sqlguard.canonical_write_table(raw)
+    if not canonical:
+        write_tables = settings.WRITE_ALLOWED_TABLES
         raise MasterApiError(
-            f"Table not allowed for writing: {table}",
+            f"Table not allowed for writing: {raw}",
             hint=f"Allowed tables: {', '.join(write_tables)}",
         )
+    table = canonical
     fields = schema_catalog.extract_table_fields(table) or {}
     if not fields:
         raise MasterApiError(
@@ -290,15 +307,20 @@ def _dedupe_rows(rows: List[List[Any]]) -> List[List[Any]]:
 
 
 @tool
-def build_insert_sql(table: str, values: Dict[str, List[Any]]) -> str:
+def build_insert_sql(table: str, values: Dict[str, Any]) -> str:
     """
     Draft ONE multi-row INSERT for a write-allowed master table.
     Nothing is executed; the SQL is returned for review in /plan mode.
-    Columns are validated against the Node schema files.
+    Columns are validated against the Node schema files. The table name is
+    canonicalised (singular/plural/typo) so a mistyped name still drafts.
 
     `values` is column-oriented: each key is a column name and each value is a list.
     All lists must have the same length. Row i is built from the i-th element of every list.
     A scalar value is broadcast to every row.
+
+    Any primary-key column you omit (e.g. `id`) is auto-filled with the raw
+    expression `UUID()` so the database generates a distinct 36-char id per row.
+    You may also pass the string `"UUID()"` explicitly for a value to emit it unquoted.
 
     Example (2 rows):
       table  = "master_product_category_attribute_assign"
@@ -321,13 +343,22 @@ def build_insert_sql(table: str, values: Dict[str, List[Any]]) -> str:
         total = len(rows)
         rows = _dedupe_rows(rows)
 
+        # Auto-fill any omitted primary-key column with a per-row UUID() so the
+        # database generates a distinct id (callers never fabricate ids by hand).
+        pk_cols = [c for c, f in fields.items() if f.get("primaryKey")]
+        missing_pk = [c for c in pk_cols if c not in cols]
+        if missing_pk:
+            cols = missing_pk + cols
+            rows = [[_UUID_EXPR] * len(missing_pk) + r for r in rows]
+
         values_sql = ",\n  ".join(
             "(" + ", ".join(_quote_write_value(v) for v in r) + ")" for r in rows
         )
         sql = f"INSERT INTO {table} ({', '.join(cols)})\nVALUES\n  {values_sql};"
 
-        # Match the exact rows if possible; fall back to the latest N when NULLs are present
-        if any(v is None for r in rows for v in r):
+        # Match the exact rows if possible; fall back to the latest N when NULLs
+        # or a raw UUID() expression are present (generated ids can't be filtered).
+        if any(v is None or _is_uuid_expr(v) for r in rows for v in r):
             order_col = "created_at" if "created_at" in fields else "id"
             verification_after = (
                 f"SELECT * FROM {table} ORDER BY {order_col} DESC LIMIT {len(rows)};"

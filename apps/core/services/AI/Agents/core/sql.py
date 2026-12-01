@@ -10,6 +10,7 @@ controller plus the small SQL builders used by the tools and workers.
 
 from __future__ import annotations
 
+import difflib
 import re
 from typing import Any, Optional, Tuple
 
@@ -117,6 +118,26 @@ def assert_select_only(query: str) -> str:
     return normalized
 
 
+def canonical_write_table(name: str) -> Optional[str]:
+    """Return the canonical allowed write-table for a possibly-mistyped name.
+
+    Accepts an exact match, a singular/plural toggle, or a close (fuzzy) match
+    against ``WRITE_ALLOWED_TABLES``.  Returns ``None`` when nothing is close
+    enough so callers can emit their own actionable error.
+    """
+    target = (name or "").strip().strip("`").lower()
+    allowed = settings.WRITE_ALLOWED_TABLES
+    if not target:
+        return None
+    if target in allowed:
+        return target
+    for candidate in (target + "s", target[:-1] if target.endswith("s") else None):
+        if candidate and candidate in allowed:
+            return candidate
+    matches = difflib.get_close_matches(target, list(allowed), n=1, cutoff=0.8)
+    return matches[0] if matches else None
+
+
 def _assert_write_target(normalized: str) -> str:
     target = write_target(normalized)
     allowed = settings.WRITE_ALLOWED_TABLES
@@ -126,9 +147,13 @@ def _assert_write_target(normalized: str) -> str:
             hint="Start with INSERT INTO / UPDATE / DELETE FROM <table>.",
         )
     if target not in allowed:
+        suggestion = canonical_write_table(target)
+        hint = f"Allowed tables: {', '.join(allowed)}"
+        if suggestion and suggestion != target:
+            hint += f" (did you mean '{suggestion}'?)"
         raise MasterApiError(
             f"Table not allowed for writing: {target}",
-            hint=f"Allowed tables: {', '.join(allowed)}",
+            hint=hint,
         )
     return target
 

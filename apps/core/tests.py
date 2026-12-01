@@ -1654,6 +1654,74 @@ class BuildWriteSqlTests(TestCase):
         self.assertFalse(data["ok"])
         self.assertIn("bogus", data["error"])
 
+    def test_canonical_write_table_normalizes_singular(self):
+        from apps.core.services.AI.Agents.core import sql as sqlguard
+
+        self.assertEqual(
+            sqlguard.canonical_write_table("master_product_attribute"),
+            "master_product_attributes",
+        )
+        self.assertEqual(
+            sqlguard.canonical_write_table("master_product_attributes"),
+            "master_product_attributes",
+        )
+        self.assertIsNone(sqlguard.canonical_write_table("totally_bogus_table"))
+
+    def test_build_insert_sql_normalizes_singular_table(self):
+        from unittest.mock import patch
+
+        from apps.core.services.AI.Agents.core import plan_tools as t
+        from apps.core.services.AI.Agents.core import schema_catalog
+
+        with patch.object(
+            schema_catalog, "extract_table_fields", return_value={"name": {}}
+        ):
+            data = json.loads(
+                t.build_insert_sql.invoke(
+                    {"table": "master_product_attribute", "values": {"name": ["x"]}}
+                )
+            )
+        self.assertTrue(data["ok"])
+        self.assertIn("INSERT INTO master_product_attributes", data["sql"])
+
+    def test_build_insert_sql_defaults_pk_to_uuid(self):
+        from unittest.mock import patch
+
+        from apps.core.services.AI.Agents.core import plan_tools as t
+        from apps.core.services.AI.Agents.core import schema_catalog
+
+        fields = {"id": {"primaryKey": True}, "name": {}}
+        with patch.object(schema_catalog, "extract_table_fields", return_value=fields):
+            data = json.loads(
+                t.build_insert_sql.invoke(
+                    {"table": "master_product_attributes", "values": {"name": ["a", "b"]}}
+                )
+            )
+        self.assertTrue(data["ok"])
+        self.assertIn("INSERT INTO master_product_attributes (id, name)", data["sql"])
+        self.assertEqual(data["sql"].count("UUID()"), 2)
+
+    def test_build_insert_sql_keeps_explicit_id(self):
+        from unittest.mock import patch
+
+        from apps.core.services.AI.Agents.core import plan_tools as t
+        from apps.core.services.AI.Agents.core import schema_catalog
+
+        fields = {"id": {"primaryKey": True}, "name": {}}
+        with patch.object(schema_catalog, "extract_table_fields", return_value=fields):
+            data = json.loads(
+                t.build_insert_sql.invoke(
+                    {
+                        "table": "master_product_attributes",
+                        "values": {"id": ["i1", "i2"], "name": ["a", "b"]},
+                    }
+                )
+            )
+        self.assertTrue(data["ok"])
+        self.assertIn("'i1'", data["sql"])
+        self.assertIn("'i2'", data["sql"])
+        self.assertNotIn("UUID()", data["sql"])
+
 
 class WebToolTests(TestCase):
     def test_fetch_web_content_blocks_private_host(self):

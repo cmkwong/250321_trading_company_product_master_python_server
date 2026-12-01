@@ -44,7 +44,8 @@ explain) and it needs more than one table (a JOIN, a count, a comparison):
    a SELECT. Never infer ids, spellings, columns, counts or rows.
 3. Prefer the purpose-built builders over hand-written SQL, and copy their
    `sql`, `verification_before` and `verification_after` verbatim:
-   - any INSERT outside attribute work: `build_insert_sql`
+   - any INSERT outside attribute work: `build_insert_sql` (omit the primary key
+     and it auto-fills `UUID()`, so never fabricate an id)
    - any UPDATE: `build_update_sql` (WHERE is mandatory)
    Attribute and category work (create an attribute, assign attributes to a
    category, add dropdown values) is owned by `manage_product_attributes` --
