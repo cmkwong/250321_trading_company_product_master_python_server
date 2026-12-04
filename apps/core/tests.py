@@ -333,6 +333,83 @@ class ProductMasterAgentStreamTests(TestCase):
         self.assertEqual(final["sql"], [])  # DROP was removed by the guardrail
         self.assertTrue(any("DROP" in r for r in final["risks"]))
 
+    def test_stream_shows_tool_args_and_result(self):
+        import json
+        from unittest.mock import patch
+
+        from apps.core.services.AI.Agents.domains.product import manager as p
+
+        class _Chunk:
+            def __init__(self, content="", tool_call_chunks=None):
+                self.content = content
+                self.tool_call_chunks = tool_call_chunks or []
+
+        class _Msg:
+            def __init__(self, type_="ai", content="", name=None, tool_call_id=None):
+                self.type = type_
+                self.content = content
+                self.name = name
+                self.tool_call_id = tool_call_id
+
+        class _FakeAgent:
+            def stream(self, inp, config=None, stream_mode=None):
+                baseline = len(inp.get("messages", []) or [])
+                yield (
+                    "messages",
+                    (_Chunk(content="reading "), {"langgraph_node": "model"}),
+                )
+                yield (
+                    "messages",
+                    (
+                        _Chunk(
+                            tool_call_chunks=[
+                                {
+                                    "name": "get_master_table_schema",
+                                    "index": 0,
+                                    "args": '{"table_name":',
+                                }
+                            ]
+                        ),
+                        {"langgraph_node": "model"},
+                    ),
+                )
+                yield (
+                    "messages",
+                    (
+                        _Chunk(
+                            tool_call_chunks=[
+                                {"index": 0, "args": '"master_categories"}'}
+                            ]
+                        ),
+                        {"langgraph_node": "model"},
+                    ),
+                )
+                tool_msg = _Msg(
+                    "tool",
+                    json.dumps({"rows": [{"a": 1}, {"a": 2}]}),
+                    name="get_master_table_schema",
+                    tool_call_id="call-1",
+                )
+                yield (
+                    "values",
+                    {"messages": [_Msg("human", "x")] * baseline + [tool_msg]},
+                )
+
+        agent = p.ProductMasterAgent()
+        with patch.object(agent, "_get_agent", return_value=_FakeAgent()):
+            events = list(agent.stream("do it"))
+
+        statuses = [e["text"] for e in events if e["type"] == "status"]
+        self.assertTrue(
+            any("calling tool: get_master_table_schema" in s for s in statuses)
+        )
+        self.assertTrue(
+            any("args:" in s and "master_categories" in s for s in statuses)
+        )
+        self.assertTrue(
+            any("result:" in s and "2 row(s)" in s for s in statuses)
+        )
+
     def test_stream_emits_heartbeat_when_agent_is_idle(self):
         import time as _time
 

@@ -305,115 +305,261 @@ def _dedupe_rows(rows: List[List[Any]]) -> List[List[Any]]:
             unique.append(r)
     return unique
 
+def _prepare_insert_rows(
+    values: List[Dict[str, Any]],
+    fields: Dict[str, Any],
+    table: str,
+) -> Tuple[List[str], List[List[Any]]]:
+    """Validate row dictionaries and align their values by column name."""
+    if not isinstance(values, list) or not values:
+        raise MasterApiError(
+            "values must be a non-empty list of row dictionaries",
+            hint='Example: [{"category_id": "cat-1", "attribute_id": "attr-1"}]',
+        )
+
+    columns = None
+    rows = []
+
+    for index, row in enumerate(values):
+        if not isinstance(row, dict):
+            raise MasterApiError(
+                f"values[{index}] must be a dictionary",
+                hint="Each dictionary represents one row to insert.",
+            )
+
+        # Reject ambiguous names rather than silently overwriting a column.
+        cleaned_names = [str(key).strip() for key in row]
+        if any(not name for name in cleaned_names):
+            raise MasterApiError(
+                f"values[{index}] contains an empty column name",
+                hint="Provide non-empty schema column names.",
+            )
+        if len(cleaned_names) != len(set(cleaned_names)):
+            raise MasterApiError(
+                f"values[{index}] contains duplicate normalized column names",
+                hint="Remove duplicate column names after stripping whitespace.",
+            )
+
+        normalized = _normalize_columns(
+            row,
+            fields,
+            table,
+            empty_msg=f"values[{index}] is empty",
+            empty_hint="Provide at least one column per row.",
+        )
+
+        if columns is None:
+            columns = list(normalized)
+        elif set(normalized) != set(columns):
+            missing = sorted(set(columns) - set(normalized))
+            extra = sorted(set(normalized) - set(columns))
+            raise MasterApiError(
+                f"values[{index}] has inconsistent columns: "
+                f"missing={missing}, extra={extra}",
+                hint="Every row must contain the same columns. "
+                "Use None explicitly for SQL NULL, not for a default.",
+            )
+
+        # Dictionary key order may differ between rows.
+        rows.append([normalized[column] for column in columns])
+
+    return columns, rows
+
+
+def _insert_verification(
+    table: str,
+    columns: List[str],
+    rows: List[List[Any]],
+) -> str:
+    """Match supplied values, including NULL; skip generated expressions."""
+    predicates = []
+
+    for row in rows:
+        conditions = []
+        for column, value in zip(columns, row):
+            if _is_uuid_expr(value):
+                continue
+            if value is None:
+                conditions.append(f"{column} IS NULL")
+            else:
+                conditions.append(f"{column} = {_quote_write_value(value)}")
+
+        # A row containing only generated expressions cannot be matched.
+        if not conditions:
+            return ""
+
+        predicates.append("(" + " AND ".join(conditions) + ")")
+
+    predicates = list(dict.fromkeys(predicates))
+    return f"SELECT * FROM {table}\nWHERE\n  " + "\n  OR ".join(predicates) + ";"
+
 
 @tool
-def build_insert_sql(table: str, values: Dict[str, Any]) -> str:
+def build_insert_sql(
+    table: str,
+    values: List[Dict[str, Any]],
+) -> str:
     """
     Draft ONE multi-row INSERT for a write-allowed master table.
-    Nothing is executed; the SQL is returned for review in /plan mode.
-    Columns are validated against the Node schema files. The table name is
-    canonicalised (singular/plural/typo) so a mistyped name still drafts.
+    Nothing is executed; SQL is returned for review in /plan mode.
 
-    `values` is column-oriented: each key is a column name and each value is a list.
-    All lists must have the same length. Row i is built from the i-th element of every list.
-    A scalar value is broadcast to every row.
+    values MUST be a non-empty list of row dictionaries.
+    Each dictionary represents ONE complete row.
+    Every dictionary must contain the same column names; key order may differ.
+    There is no row-count limit.
 
-    Any primary-key column you omit (e.g. `id`) is auto-filled with the raw
-    expression `UUID()` so the database generates a distinct 36-char id per row.
-    You may also pass the string `"UUID()"` explicitly for a value to emit it unquoted.
+    For category-attribute assignments, put category_id and attribute_id
+    together in each dictionary. Repeat category_id in another dictionary
+    when assigning another attribute to that category.
+    Never supply parallel column lists or infer a Cartesian product.
 
-    Example (2 rows):
-      table  = "master_product_category_attribute_assign"
-      values = {
-        "attribute_id": ["attr-1", "attr-2"],
-        "category_id":  ["cat-1",  "cat-2"]
-      }
+    Example:
+      values = [
+        {"category_id": "cat-1", "attribute_id": "attr-1"},
+        {"category_id": "cat-1", "attribute_id": "attr-2"},
+        {"category_id": "cat-2", "attribute_id": "attr-3"}
+      ]
+
+    Omitted columns use database defaults.
+    For configured UUID primary keys without a database default,
+    include "id": "UUID()" explicitly (MySQL-compatible databases only).
     """
     try:
         table, fields = _resolve_write_table(table)
-        values = _normalize_columns(
-            values,
-            fields,
-            table,
-            empty_msg="no values provided",
-            empty_hint='Pass at least one column, e.g. {"col": [v1, v2]}.',
-        )
+        columns, rows = _prepare_insert_rows(values, fields, table)
 
-        cols, rows = _expand_rows(values)
-        total = len(rows)
-        rows = _dedupe_rows(rows)
-
-        # Auto-fill any omitted primary-key column with a per-row UUID() so the
-        # database generates a distinct id (callers never fabricate ids by hand).
-        pk_cols = [c for c, f in fields.items() if f.get("primaryKey")]
-        missing_pk = [c for c in pk_cols if c not in cols]
-        if missing_pk:
-            cols = missing_pk + cols
-            rows = [[_UUID_EXPR] * len(missing_pk) + r for r in rows]
-
+        # Preserve requested rows; do not silently deduplicate assignments.
         values_sql = ",\n  ".join(
-            "(" + ", ".join(_quote_write_value(v) for v in r) + ")" for r in rows
+            "(" + ", ".join(_quote_write_value(value) for value in row) + ")"
+            for row in rows
         )
-        sql = f"INSERT INTO {table} ({', '.join(cols)})\nVALUES\n  {values_sql};"
 
-        # Match the exact rows if possible; fall back to the latest N when NULLs
-        # or a raw UUID() expression are present (generated ids can't be filtered).
-        if any(v is None or _is_uuid_expr(v) for r in rows for v in r):
-            order_col = "created_at" if "created_at" in fields else "id"
-            verification_after = (
-                f"SELECT * FROM {table} ORDER BY {order_col} DESC LIMIT {len(rows)};"
-            )
-        else:
-            verification_after = (
-                f"SELECT * FROM {table}\n"
-                f"WHERE ({', '.join(cols)}) IN (\n  {values_sql}\n);"
-            )
+        sql = f"INSERT INTO {table} ({', '.join(columns)})\n" f"VALUES\n  {values_sql};"
 
         return _build_payload(
             table,
             sql,
             "INSERT",
-            verification_after=verification_after,
+            verification_after=_insert_verification(table, columns, rows),
             row_count=len(rows),
-            duplicates_removed=total - len(rows),
+            duplicates_removed=0,
         )
     except MasterApiError as exc:
         return _tool_error(exc)
 
+def _validate_update_mapping(
+    data: Dict[str, Any],
+    fields: Dict[str, Any],
+    table: str,
+    *,
+    argument: str,
+) -> Dict[str, Any]:
+    """Validate a non-empty mapping of columns to literal values."""
+    if not isinstance(data, dict) or not data:
+        raise MasterApiError(
+            f"{argument} must be a non-empty dictionary",
+            hint=f"Provide column-value pairs in {argument}.",
+        )
+
+    names = [str(key).strip() for key in data]
+    if any(not name for name in names):
+        raise MasterApiError(
+            f"{argument} contains an empty column name",
+            hint="Use non-empty schema column names.",
+        )
+    if len(names) != len(set(names)):
+        raise MasterApiError(
+            f"{argument} contains duplicate normalized column names",
+            hint="Remove duplicate names after stripping whitespace.",
+        )
+
+    normalized = _normalize_columns(
+        data,
+        fields,
+        table,
+        empty_msg=f"no {argument} provided",
+        empty_hint="Provide at least one column-value pair.",
+    )
+
+    for column, value in normalized.items():
+        if isinstance(value, (list, tuple, dict, set)):
+            raise MasterApiError(
+                f"{argument}.{column} must be a scalar value",
+                hint="Use a string, number, boolean, or None. "
+                "Lists and nested objects are not supported.",
+            )
+
+        # Existing quoting helpers may treat UUID() as raw SQL.
+        # This tool accepts literals only, not generated expressions.
+        if _is_uuid_expr(value):
+            raise MasterApiError(
+                f"{argument}.{column} cannot contain a UUID() expression",
+                hint="Provide a literal value, not a generated SQL expression.",
+            )
+
+    return normalized
+
+
+def _build_equality_where(where: Dict[str, Any]) -> str:
+    """Build AND-connected equality predicates with NULL support."""
+    return "\n  AND ".join(
+        (
+            f"{column} IS NULL"
+            if value is None
+            else f"{column} = {_quote_write_value(value)}"
+        )
+        for column, value in where.items()
+    )
+
 
 @tool
-def build_update_sql(table: str, set_values: Dict[str, Any], where: str = "") -> str:
+def build_update_sql(
+    table: str,
+    set_values: Dict[str, Any],
+    where: Dict[str, Any],
+) -> str:
     """
-    Draft ONE UPDATE for a write-allowed master table. `where` is required (no full-table updates).
-    Returns SQL text for review; nothing is executed.
+    Draft ONE UPDATE for a write-allowed master table.
+    Nothing is executed; SQL is returned for review in /plan mode.
+
+    set_values is a non-empty dictionary of columns to new literal values.
+    where is a REQUIRED non-empty dictionary of columns to matching values.
+    All where conditions are joined with AND.
+    None in where means IS NULL; None in set_values means SET column = NULL.
+    Raw SQL, operators, lists, and generated expressions are not supported.
+
+    One UPDATE can affect multiple rows if they match the same conditions.
+    No row-count limit is imposed.
+
+    Example:
+      set_values = {"attribute_id": "new-attribute-id"}
+      where = {
+        "category_id": "category-id",
+        "attribute_id": "old-attribute-id"
+      }
     """
     try:
         table, fields = _resolve_write_table(table)
-        set_values = _normalize_columns(
-            set_values,
-            fields,
-            table,
-            empty_msg="no set_values provided",
-            empty_hint="Pass columns to update.",
+
+        set_values = _validate_update_mapping(
+            set_values, fields, table, argument="set_values"
+        )
+        where = _validate_update_mapping(where, fields, table, argument="where")
+
+        where_sql = _build_equality_where(where)
+        sets_sql = ",\n    ".join(
+            f"{column} = {_quote_write_value(value)}"
+            for column, value in set_values.items()
         )
 
-        where = (where or "").strip()
-        if not where:
-            raise MasterApiError(
-                "UPDATE requires a WHERE clause",
-                hint="Provide a `where` condition to avoid a full-table update.",
-            )
-
-        sets = ", ".join(
-            f"{c} = {_quote_write_value(v)}" for c, v in set_values.items()
-        )
-        sql = f"UPDATE {table}\nSET {sets}\nWHERE {where};"
+        sql = f"UPDATE {table}\n" f"SET {sets_sql}\n" f"WHERE {where_sql};"
 
         return _build_payload(
             table,
             sql,
             "UPDATE",
-            verification_before=f"SELECT * FROM {table} WHERE {where};",
+            verification_before=(f"SELECT * FROM {table}\nWHERE {where_sql};"),
+            verification_after="",
         )
     except MasterApiError as exc:
         return _tool_error(exc)

@@ -138,3 +138,10 @@ AI_ACT_ALLOW_DELETE_ALL = _env_bool("AI_ACT_ALLOW_DELETE_ALL", False)
 def show_subagent_answers() -> bool:
     return _env_bool("AI_SHOW_SUBAGENT_ANSWERS", False)
 
+
+# AI_VERBOSE_TOOLS: stream each tool call's arguments and a one-line result as
+# it happens (``core.streaming``).  On by default; set =0 for the old name-only
+# ``calling tool: <name>`` view.
+def show_tool_details() -> bool:
+    return _env_bool("AI_VERBOSE_TOOLS", True)
+

@@ -13,18 +13,64 @@ and passes it to :func:`stream_agent` explicitly, so tests can patch
 from __future__ import annotations
 
 import contextvars
+import json
 import queue
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
 
 from . import tracing
+from . import settings as _settings
 from .llm import chunk_text, usage_summary
 
 # How long stream_agent() waits for the next agent event before emitting a
 # "waiting for model..." heartbeat, so a slow prefill / tool call doesn't read
 # as a hang.  Tests override this on the manager module.
 HEARTBEAT_SECONDS = 5.0
+
+
+def _compact_json(value: Any, limit: int) -> str:
+    """Render ``value`` as one compact single-line string, truncated to ``limit``."""
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            text = str(value)
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _tool_result_line(msg: Any, name: str) -> str:
+    """One-line summary of a ``ToolMessage``'s output for the live status stream."""
+    content = getattr(msg, "content", "") or ""
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                parts.append(str(block.get("text", "")))
+        content = "".join(parts)
+
+    data = None
+    if isinstance(content, str):
+        try:
+            data = json.loads(content)
+        except (ValueError, TypeError):
+            data = None
+
+    if isinstance(data, dict):
+        if data.get("ok") is False or data.get("error"):
+            err = _compact_json(data.get("error") or "failed", 160)
+            return f"result: {name} -> ERROR: {err}"
+        if isinstance(data.get("rows"), (list, tuple)):
+            return f"result: {name} -> {len(data['rows'])} row(s)"
+        if data.get("summary"):
+            return f"result: {name} -> {_compact_json(data['summary'], 160)}"
+        return f"result: {name} -> {_compact_json(data, 160)}"
+    return f"result: {name} -> {_compact_json(content, 160)}"
 
 
 def stream_agent(
@@ -56,7 +102,13 @@ def stream_agent(
     context is copied into the thread so the graph nests under the span.
     """
     heartbeat = HEARTBEAT_SECONDS if heartbeat_seconds is None else heartbeat_seconds
+    verbose = _settings.show_tool_details()
     announced = set()
+    announced_args = set()
+    arg_buffers: Dict[Any, str] = {}
+    id_to_name: Dict[str, str] = {}
+    seen_tool_ids = set()
+    baseline = len((inp.get("messages") if isinstance(inp, dict) else None) or [])
     q: "queue.Queue[Any]" = queue.Queue()
 
     def _produce() -> None:
@@ -118,14 +170,55 @@ def stream_agent(
                 continue
             for tc in getattr(chunk, "tool_call_chunks", None) or []:
                 tc = tc or {}
-                name = tc.get("name") if isinstance(tc, dict) else None
-                idx = tc.get("index") if isinstance(tc, dict) else None
-                key = idx if idx is not None else name
-                if name and key not in announced:
-                    announced.add(key)
-                    yield {"type": "status", "text": f"calling tool: {name}"}
+                if not isinstance(tc, dict):
+                    continue
+                name = tc.get("name")
+                idx = tc.get("index")
+                call_id = tc.get("id")
+                key = idx if idx is not None else (call_id or name)
+                if name:
+                    if call_id:
+                        id_to_name[call_id] = name
+                    if key not in announced:
+                        announced.add(key)
+                        yield {"type": "status", "text": f"calling tool: {name}"}
+                if verbose:
+                    args = tc.get("args")
+                    if args is not None:
+                        fragment = (
+                            args
+                            if isinstance(args, str)
+                            else json.dumps(args, ensure_ascii=False, default=str)
+                        )
+                        arg_buffers[key] = arg_buffers.get(key, "") + fragment
+                    if key not in announced_args and key in arg_buffers:
+                        raw = arg_buffers[key].strip()
+                        try:
+                            parsed = json.loads(raw) if raw else {}
+                        except (ValueError, TypeError):
+                            parsed = None
+                        if parsed is not None:
+                            announced_args.add(key)
+                            yield {
+                                "type": "status",
+                                "text": f"  args: {_compact_json(parsed, 300)}",
+                            }
             text = chunk_text(chunk)
             if text:
                 yield {"type": "token", "text": text}
-        else:  # "values": full state snapshot (already captured in _produce)
-            continue
+        elif verbose:  # "values": full state snapshot (already captured in _produce)
+            messages = data.get("messages", []) if isinstance(data, dict) else []
+            for msg in messages[baseline:]:
+                if getattr(msg, "type", None) != "tool":
+                    continue
+                tid = getattr(msg, "tool_call_id", None) or getattr(msg, "id", None)
+                dedup = tid if tid is not None else id(msg)
+                if dedup in seen_tool_ids:
+                    continue
+                seen_tool_ids.add(dedup)
+                name = (
+                    getattr(msg, "name", None)
+                    or (id_to_name.get(tid) if tid is not None else None)
+                    or "tool"
+                )
+                yield {"type": "status", "text": _tool_result_line(msg, name)}
